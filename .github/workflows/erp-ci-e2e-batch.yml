@@ -1,0 +1,686 @@
+name: ERP · CI · E2E batch (fan-out worker)
+
+# One BATCH of another repo's Playwright shards.
+#
+# GitHub Free allows ~20 concurrent jobs per org, which caps how wide a single
+# CI run's e2e matrix can go. `erp-ci-checks.yml`'s `e2e-fanout` job splits the
+# shard set across idle fleet repos and dispatches a batch to each; this
+# workflow runs one. The dispatching repo remains the COORDINATOR — it owns the
+# checkout ref, the zone builds, the DB seed, the commit Status and every PR
+# write. A batch does exactly one thing: run its shard indices and conclude.
+# The coordinator reads that conclusion (scripts/ci/fanout.mjs run).
+#
+# This file MUST keep its `ci-` prefix: sync-workflows-to-ppap.yml mirrors only
+# `erp-ci-*.yml` to the CI fleet, and a fleet repo without this workflow is skipped
+# by the fan-out's dispatchability guard (so a missed sync degrades to fewer
+# shards, never to a silently untested one).
+#
+# It never posts a status, never touches the PR, and needs no secret beyond the
+# pool every fleet repo already has.
+
+run-name: "ERP · E2E · ${{ github.event.client_payload.ctx.pr_number && format('PR #{0}', github.event.client_payload.ctx.pr_number) || 'manual' }} · batch ${{ github.event.client_payload.batch }}/${{ github.event.client_payload.batch_count }} · ${{ github.event.client_payload.correlation }}"
+
+on:
+  repository_dispatch:
+    types: [e2e-batch]
+
+permissions: read-all
+
+# Keyed on the correlation token (coordinator head sha + run id + attempt) plus
+# the batch index, so a re-dispatched attempt supersedes its predecessor while
+# leaving other PRs' batches — and this PR's OTHER batches — alone.
+concurrency:
+  group: e2e-batch-${{ github.event.client_payload.correlation }}-${{ github.event.client_payload.batch }}
+  cancel-in-progress: true
+
+env:
+  # The shared CI cache on R2 (docs/engineering/platform/ppap-ci-fleet.md): every cache step
+  # reads these, and falls back to GitHub's own cache while they are unset.
+  CI_CACHE_ENDPOINT: ${{ vars.CI_CACHE_ENDPOINT }}
+  CI_CACHE_BUCKET: ${{ vars.CI_CACHE_BUCKET }}
+  CI_CACHE_KEY_ID: ${{ secrets.CI_CACHE_KEY_ID }}
+  CI_CACHE_SECRET: ${{ secrets.CI_CACHE_SECRET }}
+  PRIVATE_REPO: NamThuanVn/erp-namthuan
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
+jobs:
+  # Cheap gate in front of the expensive matrix. Two jobs in one:
+  #   1. Turn the space-separated shard list into the JSON array the matrix
+  #      needs (`fromJSON`).
+  #   2. STALE CHECK — re-read the PR's live head. The coordinator's own
+  #      concurrency cancels its run when a new commit lands, but that cancel
+  #      does NOT reach across repos, and an orphan batch here does not merely
+  #      waste free minutes: it holds JOB SLOTS in this org, which is the exact
+  #      resource the fan-out exists to conserve. Bailing here (rather than
+  #      after a 2-minute stack boot) returns the slots almost immediately.
+  #      Fails OPEN: if the head cannot be read we still run, because skipping
+  #      shards would let the coordinator conclude green on an untested slice.
+  plan:
+    name: E2E batch ${{ github.event.client_payload.batch }} · plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      # PAT pool: pick whichever pooled account still has REST quota. ONE account's
+      # 5,000/hr used to cover the whole agent fleet, every fleet CI status post, the
+      # deploy graph AND the PR CI dispatcher — when it ran dry, even human PR CI
+      # could not be dispatched (`API rate limit exceeded for user ID 286265802`,
+      # ppap run 32333654329). `GET /rate_limit` does NOT count against the limit, so
+      # probing every token is free. Inlined rather than calling
+      # `scripts/ci/ppap/pat-pool.sh` (the canonical copy — keep the two in step)
+      # because a private-repo checkout itself needs a token, so the pool cannot live
+      # behind it.
+      #
+      # PAT_TOKEN_POOL is the ONLY source — the single-PAT fallback was retired once
+      # the pool was live in all 8 stores (#2611 shipped it, this removed it). That is
+      # deliberate: a fallback meant a mis-set pool silently reverted the whole system
+      # to one account's quota, i.e. straight back to the outage above, looking healthy
+      # the entire time. Now a missing pool fails the job loudly instead.
+      - name: Resolve PAT from pool
+        env:
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+          AUTH_MODE: ${{ vars.FLEET_AUTH_MODE }}
+          APP_ID: ${{ secrets.FLEET_APP_ID }}
+          APP_KEY: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+          # A batch job's PAT budgets from its coordinator (scripts/ci/ppap/fleet-token.sh hint); empty otherwise.
+          FLEET_PAT_HINT: ${{ github.event.client_payload.ctx.pat_hint }}
+        run: |
+          set -uo pipefail
+          if [ "${AUTH_MODE:-pat}" = app ]; then
+            # GitHub App mode (docs/engineering/platform/ppap-github-app.md): one App
+            # installed on every fleet org instead of the pooled user PATs. Mint the
+            # NamThuanVn installation's token here (the checkout needs it), then fetch
+            # scripts/ci/ppap/fleet-token.sh from main and let it install the `gh`
+            # wrapper + git helper that hand every later call its own org's token.
+            D="$RUNNER_TEMP/fleet-app"; mkdir -p "$D/tokens"; chmod 700 "$D" "$D/tokens"
+            B64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+            KEY=$(mktemp); chmod 600 "$KEY"; printf '%s\n' "$APP_KEY" > "$KEY"; NOW=$(date +%s)
+            JWT="$(printf '{"alg":"RS256","typ":"JWT"}' | B64).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW-60)) $((NOW+540)) "$APP_ID" | B64)"
+            JWT="$JWT.$(printf '%s' "$JWT" | openssl dgst -sha256 -sign "$KEY" | B64)"; rm -f "$KEY"
+            ID=$(curl -sf -m 20 -H "Authorization: Bearer $JWT" https://api.github.com/orgs/NamThuanVn/installation | jq -r '.id // empty')
+            TOK=$(curl -sf -m 20 -X POST -H "Authorization: Bearer $JWT" "https://api.github.com/app/installations/${ID:-0}/access_tokens")
+            BEST=$(printf '%s' "$TOK" | jq -r '.token // empty'); EXP=$(printf '%s' "$TOK" | jq -r '.expires_at // empty | fromdateiso8601')
+            [ -n "$BEST" ] || { echo "::error::FLEET_AUTH_MODE=app but no App token for NamThuanVn — check FLEET_APP_ID / FLEET_APP_PRIVATE_KEY on this repo and that the App is installed (ppap-github-app.md)"; exit 1; }
+            echo "::add-mask::$BEST"
+            printf '%s %s\n' "$EXP" "$BEST" > "$D/tokens/NamThuanVn"
+            # raw.githubusercontent.com costs no REST quota; the contents API costs one NT call per job
+            # (about 80 jobs per PR). The contents API stays as the fallback.
+            curl -sf -m 20 -H "Authorization: Bearer $BEST" -o "$D/fleet-token.sh" \
+              'https://raw.githubusercontent.com/NamThuanVn/erp-namthuan/main/scripts/ci/ppap/fleet-token.sh' \
+              || curl -sf -m 20 -H "Authorization: Bearer $BEST" -H 'Accept: application/vnd.github.raw' -o "$D/fleet-token.sh" \
+              'https://api.github.com/repos/NamThuanVn/erp-namthuan/contents/scripts/ci/ppap/fleet-token.sh?ref=main' \
+              || { echo "::error::could not fetch scripts/ci/ppap/fleet-token.sh from main"; exit 1; }
+            FLEET_APP_ID="$APP_ID" FLEET_APP_KEY="$APP_KEY" FLEET_APP_DIR="$D" bash "$D/fleet-token.sh" setup || exit 1
+            # actions/checkout spends one GET /repos/{owner}/{repo}/hash-algorithm per checkout of a
+            # branch, on the token it is given. A checkout that persists no credentials only reads,
+            # so it takes a pooled PAT (CHECKOUT_PAT) for that call; git writes stay on the App.
+            CO=$(FLEET_APP_DIR="$D" "$D/bin/fleet-token" spill NamThuanVn api repos/NamThuanVn/erp-namthuan/hash-algorithm 2>/dev/null) || CO=''
+            if [ -n "$CO" ]; then echo "::add-mask::$CO"; echo "CHECKOUT_PAT=$CO" >> "$GITHUB_ENV"; fi
+            LOGIN='namthuan-erp-fleet[bot]'
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; echo "FLEET_AUTH_MODE=app"; } >> "$GITHUB_ENV"
+            echo "GitHub App -> @$LOGIN"
+          else
+            POOL=$(printf '%s\n' "${PAT_POOL:-}" | tr ',' '\n' | tr -d '[:blank:]' | grep -v '^$')
+            # Shuffle before the scan so EQUAL budgets tie-break evenly. The `-gt` below
+            # keeps the FIRST token on a tie, and a rested pool is ALL ties — every
+            # account reads 5000 — so one account served every job while the rest idled,
+            # which is the concentration the pool exists to prevent. Jobs shuffle
+            # independently, so a fan-out spreads instead of stampeding onto one token.
+            POOL=$(printf '%s\n' "$POOL" | while IFS= read -r T; do printf '%s\t%s\n' "$RANDOM" "$T"; done | sort -n | cut -f2-)
+            # The budget comes from the X-RateLimit headers of a REAL call (GET /user, which
+            # also names the account), never from /rate_limit: for these accounts that
+            # endpoint reports 0 used while real calls show hundreds (2026-10-08, it2nt:
+            # /rate_limit 0 vs /user 916), so every job saw a 5000-each tie and piled onto
+            # one account until GitHub refused it. Stop at the first account with GOOD calls
+            # left — still about one call per job, and the login comes with it.
+            GOOD=1500; BEST=''; BEST_REM=-1; LOGIN=''; BODY=$(mktemp)
+            while IFS= read -r T; do
+              [ -n "$T" ] || continue
+              echo "::add-mask::$T"
+              H=$(curl -s -m 15 -D - -o "$BODY" -H "Authorization: Bearer $T" https://api.github.com/user) || continue
+              R=$(printf '%s\n' "$H" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-ratelimit-remaining"{print $2}' | tail -n1)
+              case "$R" in ''|*[!0-9]*) continue ;; esac
+              L=$(jq -r '.login // empty' "$BODY" 2>/dev/null)
+              [ -n "$L" ] || continue
+              if [ "$R" -gt "$BEST_REM" ]; then BEST="$T"; BEST_REM="$R"; LOGIN="$L"; fi
+              [ "$R" -ge "$GOOD" ] && break
+            done <<< "$POOL"
+            rm -f "$BODY"
+            [ -n "$BEST" ] || { echo "::error::PAT_TOKEN_POOL is unset/empty on this repo, or every token in it was unreachable — see docs/engineering/platform/ppap-secrets.md § PAT_TOKEN_POOL"; exit 1; }
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; } >> "$GITHUB_ENV"
+            echo "PAT pool -> @$LOGIN ($BEST_REM core remaining)"
+            if [ "$BEST_REM" -lt 500 ]; then
+              echo "::warning::best pooled PAT has only $BEST_REM core calls left — add another account to PAT_TOKEN_POOL"
+            fi
+          fi
+          exit 0
+
+      - id: plan
+        env:
+          GH_TOKEN: ${{ env.RESOLVED_PAT }}
+          SHARDS: ${{ github.event.client_payload.shards }}
+          PR_NUMBER: ${{ github.event.client_payload.ctx.pr_number }}
+          HEAD_SHA: ${{ github.event.client_payload.ctx.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SHARDS// /}" ]; then
+            echo "::error::empty shard list in client_payload"
+            exit 1
+          fi
+          # Explicit array read rather than an unquoted expansion: the split is
+          # intentional, but doing it this way keeps shellcheck satisfied
+          # without a suppression.
+          read -r -a SHARD_ARR <<< "$SHARDS"
+          JSON=$(printf '%s\n' "${SHARD_ARR[@]}" | jq -R 'tonumber' | jq -cs '.')
+          echo "shards=$JSON" >> "$GITHUB_OUTPUT"
+
+          RUN=true
+          if [ -n "${PR_NUMBER:-}" ] && [ -n "${HEAD_SHA:-}" ]; then
+            CURRENT=$(gh api "repos/${PRIVATE_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha // ""' 2>/dev/null || true)
+            if [ -n "$CURRENT" ] && [ "$CURRENT" != "$HEAD_SHA" ]; then
+              echo "::notice::stale batch — coordinator tested $HEAD_SHA but PR #$PR_NUMBER is now $CURRENT; skipping."
+              RUN=false
+            fi
+          fi
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          echo "▶ batch shards=$JSON run=$RUN" >&2
+
+      # The job's GitHub calls per token as ONE greppable log line (scripts/ci/ppap/fleet-token.sh
+      # calls-report) — ranks which jobs burn the NT App's 5,000/h. App mode only; never fails.
+      - name: GitHub calls (NT / PAT)
+        if: always()
+        run: command -v fleet-token >/dev/null 2>&1 && fleet-token calls-report || true
+
+  # Identical to erp-ci-checks.yml's `e2e` job, except the build/seed artifacts are
+  # pulled from the COORDINATOR's run in another repo. Keep the two in step:
+  # a change to the boot/run contract in one must land in the other.
+  e2e:
+    name: E2E (shard ${{ matrix.shard }})
+    needs: plan
+    if: ${{ needs.plan.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    # 30 was exhausted twice by cumulative shard runtime under fan-out
+    # contention (PR #3093, two dispatches, shard 8: test 71/73 — MSG-88's
+    # own 420s test.setTimeout, apps/web/core/shell/e2e/messages/messenger-mute-duration.spec.ts
+    # — only got to START at ~26min into the job). The job ceiling killed the
+    # run, not any one test's own timeout; widen rather than rerun-dodge, per
+    # that spec's own history of widening its test timeout for the same
+    # symptom.
+    timeout-minutes: 40
+    strategy:
+      # Every shard runs to completion. This was `true`, and together with
+      # `maxFailures: 1` (playwright.config.ts) and the fan-out's cross-batch
+      # cancel (scripts/ci/fanout.mjs) it meant one failing test cancelled the
+      # other 7 shards here AND the other 3 batches — so a 32-shard run
+      # reported exactly ONE failure no matter how many were broken. An agent
+      # driving CI got one failure per round trip and ran out of continuations
+      # before it ran out of bugs. All three layers are gone; the per-shard
+      # budget in playwright.config.ts is what bounds a red run now.
+      #
+      # Costs no extra WALL-CLOCK: the siblings are already running in
+      # parallel, so cancelling them only saved runner-minutes on a run that
+      # was going to be repeated anyway — re-paying e2e-build-zones and
+      # e2e-seed each time. A red run now costs about what a green one does.
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      # PAT pool: pick whichever pooled account still has REST quota. ONE account's
+      # 5,000/hr used to cover the whole agent fleet, every fleet CI status post, the
+      # deploy graph AND the PR CI dispatcher — when it ran dry, even human PR CI
+      # could not be dispatched (`API rate limit exceeded for user ID 286265802`,
+      # ppap run 32333654329). `GET /rate_limit` does NOT count against the limit, so
+      # probing every token is free. Inlined rather than calling
+      # `scripts/ci/ppap/pat-pool.sh` (the canonical copy — keep the two in step)
+      # because a private-repo checkout itself needs a token, so the pool cannot live
+      # behind it.
+      #
+      # PAT_TOKEN_POOL is the ONLY source — the single-PAT fallback was retired once
+      # the pool was live in all 8 stores (#2611 shipped it, this removed it). That is
+      # deliberate: a fallback meant a mis-set pool silently reverted the whole system
+      # to one account's quota, i.e. straight back to the outage above, looking healthy
+      # the entire time. Now a missing pool fails the job loudly instead.
+      - name: Resolve PAT from pool
+        env:
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+          AUTH_MODE: ${{ vars.FLEET_AUTH_MODE }}
+          APP_ID: ${{ secrets.FLEET_APP_ID }}
+          APP_KEY: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+          # A batch job's PAT budgets from its coordinator (scripts/ci/ppap/fleet-token.sh hint); empty otherwise.
+          FLEET_PAT_HINT: ${{ github.event.client_payload.ctx.pat_hint }}
+        run: |
+          set -uo pipefail
+          if [ "${AUTH_MODE:-pat}" = app ]; then
+            # GitHub App mode (docs/engineering/platform/ppap-github-app.md): one App
+            # installed on every fleet org instead of the pooled user PATs. Mint the
+            # NamThuanVn installation's token here (the checkout needs it), then fetch
+            # scripts/ci/ppap/fleet-token.sh from main and let it install the `gh`
+            # wrapper + git helper that hand every later call its own org's token.
+            D="$RUNNER_TEMP/fleet-app"; mkdir -p "$D/tokens"; chmod 700 "$D" "$D/tokens"
+            B64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+            KEY=$(mktemp); chmod 600 "$KEY"; printf '%s\n' "$APP_KEY" > "$KEY"; NOW=$(date +%s)
+            JWT="$(printf '{"alg":"RS256","typ":"JWT"}' | B64).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW-60)) $((NOW+540)) "$APP_ID" | B64)"
+            JWT="$JWT.$(printf '%s' "$JWT" | openssl dgst -sha256 -sign "$KEY" | B64)"; rm -f "$KEY"
+            ID=$(curl -sf -m 20 -H "Authorization: Bearer $JWT" https://api.github.com/orgs/NamThuanVn/installation | jq -r '.id // empty')
+            TOK=$(curl -sf -m 20 -X POST -H "Authorization: Bearer $JWT" "https://api.github.com/app/installations/${ID:-0}/access_tokens")
+            BEST=$(printf '%s' "$TOK" | jq -r '.token // empty'); EXP=$(printf '%s' "$TOK" | jq -r '.expires_at // empty | fromdateiso8601')
+            [ -n "$BEST" ] || { echo "::error::FLEET_AUTH_MODE=app but no App token for NamThuanVn — check FLEET_APP_ID / FLEET_APP_PRIVATE_KEY on this repo and that the App is installed (ppap-github-app.md)"; exit 1; }
+            echo "::add-mask::$BEST"
+            printf '%s %s\n' "$EXP" "$BEST" > "$D/tokens/NamThuanVn"
+            # raw.githubusercontent.com costs no REST quota; the contents API costs one NT call per job
+            # (about 80 jobs per PR). The contents API stays as the fallback.
+            curl -sf -m 20 -H "Authorization: Bearer $BEST" -o "$D/fleet-token.sh" \
+              'https://raw.githubusercontent.com/NamThuanVn/erp-namthuan/main/scripts/ci/ppap/fleet-token.sh' \
+              || curl -sf -m 20 -H "Authorization: Bearer $BEST" -H 'Accept: application/vnd.github.raw' -o "$D/fleet-token.sh" \
+              'https://api.github.com/repos/NamThuanVn/erp-namthuan/contents/scripts/ci/ppap/fleet-token.sh?ref=main' \
+              || { echo "::error::could not fetch scripts/ci/ppap/fleet-token.sh from main"; exit 1; }
+            FLEET_APP_ID="$APP_ID" FLEET_APP_KEY="$APP_KEY" FLEET_APP_DIR="$D" bash "$D/fleet-token.sh" setup || exit 1
+            # actions/checkout spends one GET /repos/{owner}/{repo}/hash-algorithm per checkout of a
+            # branch, on the token it is given. A checkout that persists no credentials only reads,
+            # so it takes a pooled PAT (CHECKOUT_PAT) for that call; git writes stay on the App.
+            CO=$(FLEET_APP_DIR="$D" "$D/bin/fleet-token" spill NamThuanVn api repos/NamThuanVn/erp-namthuan/hash-algorithm 2>/dev/null) || CO=''
+            if [ -n "$CO" ]; then echo "::add-mask::$CO"; echo "CHECKOUT_PAT=$CO" >> "$GITHUB_ENV"; fi
+            LOGIN='namthuan-erp-fleet[bot]'
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; echo "FLEET_AUTH_MODE=app"; } >> "$GITHUB_ENV"
+            echo "GitHub App -> @$LOGIN"
+          else
+            POOL=$(printf '%s\n' "${PAT_POOL:-}" | tr ',' '\n' | tr -d '[:blank:]' | grep -v '^$')
+            # Shuffle before the scan so EQUAL budgets tie-break evenly. The `-gt` below
+            # keeps the FIRST token on a tie, and a rested pool is ALL ties — every
+            # account reads 5000 — so one account served every job while the rest idled,
+            # which is the concentration the pool exists to prevent. Jobs shuffle
+            # independently, so a fan-out spreads instead of stampeding onto one token.
+            POOL=$(printf '%s\n' "$POOL" | while IFS= read -r T; do printf '%s\t%s\n' "$RANDOM" "$T"; done | sort -n | cut -f2-)
+            # The budget comes from the X-RateLimit headers of a REAL call (GET /user, which
+            # also names the account), never from /rate_limit: for these accounts that
+            # endpoint reports 0 used while real calls show hundreds (2026-10-08, it2nt:
+            # /rate_limit 0 vs /user 916), so every job saw a 5000-each tie and piled onto
+            # one account until GitHub refused it. Stop at the first account with GOOD calls
+            # left — still about one call per job, and the login comes with it.
+            GOOD=1500; BEST=''; BEST_REM=-1; LOGIN=''; BODY=$(mktemp)
+            while IFS= read -r T; do
+              [ -n "$T" ] || continue
+              echo "::add-mask::$T"
+              H=$(curl -s -m 15 -D - -o "$BODY" -H "Authorization: Bearer $T" https://api.github.com/user) || continue
+              R=$(printf '%s\n' "$H" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-ratelimit-remaining"{print $2}' | tail -n1)
+              case "$R" in ''|*[!0-9]*) continue ;; esac
+              L=$(jq -r '.login // empty' "$BODY" 2>/dev/null)
+              [ -n "$L" ] || continue
+              if [ "$R" -gt "$BEST_REM" ]; then BEST="$T"; BEST_REM="$R"; LOGIN="$L"; fi
+              [ "$R" -ge "$GOOD" ] && break
+            done <<< "$POOL"
+            rm -f "$BODY"
+            [ -n "$BEST" ] || { echo "::error::PAT_TOKEN_POOL is unset/empty on this repo, or every token in it was unreachable — see docs/engineering/platform/ppap-secrets.md § PAT_TOKEN_POOL"; exit 1; }
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; } >> "$GITHUB_ENV"
+            echo "PAT pool -> @$LOGIN ($BEST_REM core remaining)"
+            if [ "$BEST_REM" -lt 500 ]; then
+              echo "::warning::best pooled PAT has only $BEST_REM core calls left — add another account to PAT_TOKEN_POOL"
+            fi
+          fi
+          exit 0
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          token: ${{ env.CHECKOUT_PAT || env.RESOLVED_PAT }}
+          ref: ${{ github.event.client_payload.ctx.checkout_ref }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/install
+
+      - name: Resolve Playwright version
+        id: pw
+        run: |
+          set -euo pipefail
+          VER=$(node -e "console.log(require('./node_modules/@playwright/test/package.json').version)")
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        uses: tespkg/actions-cache@e07e2d4953dc8c020d447363e5064e36d04f3cf9 # v1.10.2
+        id: pw-cache
+        env:
+          AWS_ACCESS_KEY_ID: ${{ env.CI_CACHE_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ env.CI_CACHE_SECRET }}
+        with:
+          endpoint: ${{ env.CI_CACHE_ENDPOINT || 'r2.invalid' }}
+          bucket: ${{ env.CI_CACHE_BUCKET || 'unset' }}
+          region: auto
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+
+      # NOT `--with-deps`, and NOT unconditional. Both are deliberate.
+      #
+      # `--with-deps` runs apt REGARDLESS of the browser cache, and what it
+      # installs is mostly FONTS — fonts-ipafont-gothic, fonts-wqy-zenhei,
+      # xfonts-cyrillic, fonts-tlwg-loma. On 2026-09-04 that step took 30m28s on
+      # a shard whose browser cache had HIT, with 3-7 minute stalls on individual
+      # 300KB files and `Ign:` retries, because the fan-out starts 32 shards at
+      # once and they all hit the same azure.archive.ubuntu.com mirror in the
+      # same instant. The job was then cancelled having run tests for 2 minutes.
+      #
+      # This suite needs none of it: zero toHaveScreenshot/toMatchSnapshot
+      # assertions, no CJK/Thai/Cyrillic text asserted anywhere, and the app is
+      # EN/VI — Latin plus Vietnamese diacritics, which the ubuntu-latest image
+      # already renders. That image also ships the shared libraries Chromium
+      # links against, which is the only part of `--with-deps` that was ever
+      # load-bearing here.
+      #
+      # If a shard ever dies on a missing .so, the runner image dropped a lib and
+      # `playwright install-deps chromium` is the answer — that fails fast and
+      # loudly. If someone adds visual-regression snapshots, restore the fonts
+      # FIRST: missing glyphs change rendering silently.
+      - name: Install Playwright Chromium
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: pnpm exec playwright install chromium
+
+      # CROSS-REPO artifact download — the zone bundles and the seeded DB were
+      # built once, by the coordinator, in a different org. download-artifact
+      # supports this via `repository` + `run-id`; every pooled PAT already carries
+      # actions:read on every fleet repo, so no new secret is involved.
+      # Retried, deliberately. This download crosses an org boundary and
+      # pulls the full zone-bundle set, which makes it the most
+      # network-exposed step in the batch — and a `Connect Timeout Error` here
+      # is an INFRA failure, not a test result. Back when this matrix was
+      # `fail-fast: true`, one such blip took its 7 sibling shards down with it
+      # and reddened the PR (observed: Delta batch 3/4, run 31678948548). The
+      # matrix no longer cascades, but the retry still earns its place: without
+      # it the blip fails THIS shard, which silently drops its ~25 specs from
+      # the run.
+      #
+      # The retry used to fire ~0.7s later on the SAME token — the right shape
+      # for a network blip, and useless against the failure that actually froze
+      # the fleet: `API rate limit exceeded for user ID <N>` on the pooled PAT.
+      # Observed 2026-09-26 on PR #4189's own CI (batches 2 and 4, shards 6, 16
+      # and 44): the pool probe resolved @it1nt reading 5000/5000, and twenty
+      # seconds later BOTH attempts 403'd on that account. It cleared again
+      # inside five minutes, so it was never the hourly `core` bucket the probe
+      # reads — which is why re-probing headroom cannot route around it either.
+      # Three shards died, the PR went red on pure infrastructure, and the agent
+      # lane spent its whole CI-wait budget re-running it before exiting 65 at
+      # `terminal-state-unmet`: a fleet hold, caused by a 403 that had already
+      # expired.
+      #
+      # So each retry now BACKS OFF and RE-ROUTES — a jittered sleep (the 403 is
+      # short-lived, and 48 shards retrying in lockstep is part of what trips it)
+      # plus a pool re-resolve that EXCLUDES every account already seen to refuse
+      # THIS download, which is knowledge `GET /rate_limit` does not have. Both
+      # cost nothing on the happy path: they are gated on the previous attempt
+      # having failed. The last attempt is deliberately not `continue-on-error` —
+      # a shard that cannot get artifacts must go red, never silently drop its
+      # ~25 specs.
+      # App mode (ppap-github-app.md): an installation token reads ONE org, and
+      # download-artifact never goes through the fleet-token gh wrapper — so hand
+      # it the coordinator org's token explicitly. Under the pool this sets
+      # nothing and the steps below read RESOLVED_PAT as before.
+      - name: Token for the coordinator's org
+        if: env.FLEET_AUTH_MODE == 'app'
+        env:
+          ARTIFACT_REPO: ${{ github.event.client_payload.ctx.artifact_repo }}
+        run: |
+          set -euo pipefail
+          T=$(fleet-token get "${ARTIFACT_REPO%%/*}")
+          echo "::add-mask::$T"
+          echo "ARTIFACT_TOKEN=$T" >> "$GITHUB_ENV"
+
+      # A scoped run dispatches this batch before its zone builds finish, so the
+      # runner sets up (checkout, install, Playwright) while the shell builds and
+      # waits here for the artifacts — and fails at once if a build failed.
+      - name: Wait for the coordinator's zone builds and seed
+        if: github.event.client_payload.ctx.await_build == '1'
+        env:
+          GH_TOKEN: ${{ env.ARTIFACT_TOKEN || env.RESOLVED_PAT }}
+          ARTIFACT_REPO: ${{ github.event.client_payload.ctx.artifact_repo }}
+          ARTIFACT_RUN_ID: ${{ github.event.client_payload.ctx.artifact_run_id }}
+        run: bash scripts/ci/e2e/await-build.sh "$ARTIFACT_REPO" "$ARTIFACT_RUN_ID"
+
+      - name: Restore e2e build + seed from coordinator
+        id: restore
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: e2e-*
+          merge-multiple: true
+          repository: ${{ github.event.client_payload.ctx.artifact_repo }}
+          run-id: ${{ github.event.client_payload.ctx.artifact_run_id }}
+          github-token: ${{ env.ARTIFACT_TOKEN || env.RESOLVED_PAT }}
+
+      # The private repo is checked out by now, so this calls the canonical pool
+      # script instead of inlining a third copy of the selection.
+      - name: Back off and re-route the PAT before retrying
+        if: steps.restore.outcome == 'failure'
+        env:
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+        run: |
+          set -uo pipefail
+          sleep $((20 + RANDOM % 40))
+          # App mode: one App, nothing to re-route to — the backoff is the fix.
+          [ "${FLEET_AUTH_MODE:-}" = app ] && exit 0
+          TRIED="${TRIED_PAT_LOGINS:+$TRIED_PAT_LOGINS,}${RESOLVED_PAT_LOGIN:-}"
+          echo "TRIED_PAT_LOGINS=$TRIED" >> "$GITHUB_ENV"
+          POOL_EXCLUDE_LOGIN="$TRIED" bash scripts/ci/ppap/pat-pool.sh
+
+      - name: Restore e2e build + seed (retry)
+        id: restore2
+        if: steps.restore.outcome == 'failure'
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: e2e-*
+          merge-multiple: true
+          repository: ${{ github.event.client_payload.ctx.artifact_repo }}
+          run-id: ${{ github.event.client_payload.ctx.artifact_run_id }}
+          github-token: ${{ env.ARTIFACT_TOKEN || env.RESOLVED_PAT }}
+
+      - name: Back off harder and re-route again
+        if: steps.restore.outcome == 'failure' && steps.restore2.outcome == 'failure'
+        env:
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+        run: |
+          set -uo pipefail
+          sleep $((60 + RANDOM % 60))
+          # App mode: one App, nothing to re-route to — the backoff is the fix.
+          [ "${FLEET_AUTH_MODE:-}" = app ] && exit 0
+          TRIED="${TRIED_PAT_LOGINS:+$TRIED_PAT_LOGINS,}${RESOLVED_PAT_LOGIN:-}"
+          echo "TRIED_PAT_LOGINS=$TRIED" >> "$GITHUB_ENV"
+          POOL_EXCLUDE_LOGIN="$TRIED" bash scripts/ci/ppap/pat-pool.sh
+
+      - name: Restore e2e build + seed (final retry)
+        if: steps.restore.outcome == 'failure' && steps.restore2.outcome == 'failure'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: e2e-*
+          merge-multiple: true
+          repository: ${{ github.event.client_payload.ctx.artifact_repo }}
+          run-id: ${{ github.event.client_payload.ctx.artifact_run_id }}
+          github-token: ${{ env.ARTIFACT_TOKEN || env.RESOLVED_PAT }}
+
+      - name: Unpack e2e build + seed
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tars=(*.tar)
+          if [ ${#tars[@]} -eq 0 ]; then
+            echo "::error::no artifacts restored from ${{ github.event.client_payload.ctx.artifact_repo }} run ${{ github.event.client_payload.ctx.artifact_run_id }} — cannot run this batch"
+            exit 1
+          fi
+          for f in "${tars[@]}"; do tar -xf "$f"; done
+          echo "▶ unpacked ${#tars[@]} artifact tar(s)"
+
+      # Same boot + reboot-once-on-infra-failure contract as the coordinator's
+      # shard job. A batch checkout always postdates scripts/ci/e2e/ci-boot.sh
+      # (this workflow is newer), so there is no legacy inline-boot fallback —
+      # a missing script is a hard, clearly-labelled error instead.
+      - name: Boot e2e stack + run Playwright shard ${{ matrix.shard }}/${{ github.event.client_payload.total }}
+        env:
+          PLAYWRIGHT_NO_WEB_SERVER: '1'
+          SHARD: ${{ matrix.shard }}
+          TOTAL: ${{ github.event.client_payload.total }}
+          E2E_TARGETS: ${{ github.event.client_payload.ctx.targets }}
+          NODE_OPTIONS: --dns-result-order=ipv4first
+        run: |
+          set -uo pipefail
+          if [ ! -f scripts/ci/e2e/ci-boot.sh ]; then
+            echo "::error::scripts/ci/e2e/ci-boot.sh is missing on this ref — rebase the PR onto main."
+            exit 1
+          fi
+          serve_alive() { local p; p="$(cat .wrangler/e2e-serve.pid 2>/dev/null || true)"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+          teardown_serve() {
+            local p; p="$(cat .wrangler/e2e-serve.pid 2>/dev/null || true)"
+            [ -n "$p" ] || return 0
+            kill -TERM -- -"$p" 2>/dev/null || true; sleep 2; kill -KILL -- -"$p" 2>/dev/null || true
+          }
+          # Whole spec files packed by measured duration (scripts/ci/e2e/shard-files.mjs):
+          # `--shard=i/N` cuts the test list by COUNT in file order, so a slow spec family
+          # lands in one shard and outruns its globalTimeout. A ref that predates the
+          # script, or a plan that errors, keeps `--shard` — a planning bug must not turn
+          # every shard of every run red.
+          SELECT="--shard=$SHARD/$TOTAL $E2E_TARGETS"
+          if [ -f scripts/ci/e2e/shard-files.mjs ]; then
+            # shellcheck disable=SC2086  # E2E_TARGETS is an intentional path list
+            if FILES="$(node scripts/ci/e2e/shard-files.mjs plan --shard "$SHARD" --total "$TOTAL" $E2E_TARGETS | tr '\n' ' ')"; then
+              if [ -z "${FILES// /}" ]; then
+                echo "::notice::shard $SHARD/$TOTAL has no spec files — the split has fewer files than shards"
+                exit 0
+              fi
+              SELECT="$FILES"
+              echo "shard $SHARD/$TOTAL runs $(wc -w <<<"$FILES") spec files, packed by duration"
+            else
+              echo "::warning::shard-files.mjs could not plan shard $SHARD/$TOTAL — falling back to --shard"
+            fi
+          fi
+          attempt() {
+            bash scripts/ci/e2e/ci-boot.sh || return 70
+            # `line,json`, and ON THE COMMAND LINE rather than in
+            # packages/e2e-kit/src/config.ts: `--reporter` OVERRIDES the config's
+            # value outright, so a reporter added there would be silently
+            # discarded here and `results.json` would never exist — the whole
+            # rich-payload path would degrade to log-scraping with no error to
+            # notice. It also belongs here on the merits: only CI consumes the
+            # json report, and a local run should not litter the tree with one.
+            # `line` stays first so the job log reads exactly as it did.
+            # shellcheck disable=SC2086  # SELECT is an intentional word list
+            PLAYWRIGHT_BASE_URL="http://localhost:$(cat .wrangler/e2e-port)" \
+            PLAYWRIGHT_JSON_OUTPUT_NAME=test-results/results.json \
+              pnpm exec playwright test --reporter=line,json $SELECT
+          }
+          rc=0
+          attempt || rc=$?
+          [ "$rc" -eq 0 ] && exit 0
+          if [ "$rc" -ne 70 ] && serve_alive; then
+            echo "::error::shard $SHARD/$TOTAL failed with the stack still alive — a genuine test failure, not retrying"
+            teardown_serve
+            exit "$rc"
+          fi
+          echo "::warning::infra failure on shard $SHARD/$TOTAL (rc=$rc) — rebooting the stack and re-running this shard once"
+          teardown_serve
+          mv e2e-serve.log e2e-serve.attempt1.log 2>/dev/null || true
+          attempt
+
+      - name: Tear down e2e stack
+        if: always()
+        run: |
+          SERVE_PID="$(cat .wrangler/e2e-serve.pid 2>/dev/null || true)"
+          if [ -n "$SERVE_PID" ]; then
+            kill -TERM -- -"$SERVE_PID" 2>/dev/null || true
+            sleep 2
+            kill -KILL -- -"$SERVE_PID" 2>/dev/null || true
+          fi
+
+      # Flaky-passed-on-retry still leaves evidence in test-results/; upload it
+      # alongside genuine failures so the coordinator's noise scan and /fix-ci
+      # can see it. Every Playwright shard in the fleet runs here — the
+      # coordinator has held no shards since the fan-out landed — so this is the
+      # only place the signal exists.
+      #
+      # The test is for a retained ARTIFACT, not for a non-empty directory, and
+      # the difference is the whole step. Playwright ALWAYS writes
+      # `<outputDir>/.last-run.json` (runner/index.js `_lastRunFile`), so
+      # `[ -n "$(ls -A test-results)" ]` — which this was — is true on every
+      # green shard: the "flaky first attempt" notice fired on 48 of 48 shards
+      # of a spotless run and uploaded 48 artifacts holding nothing but
+      # e2e-serve.log. A detector that fires always says exactly as much as one
+      # that never fires. A real retained attempt is a screenshot/trace FILE, so
+      # match on any file that is not the bookkeeping one — which stays correct
+      # whether or not a caller passes `--output` (shard.sh does, this job does
+      # not, and both nest .last-run.json inside whatever dir they chose).
+      #
+      # `results.json` is excluded for the SAME reason and was the miss that kept
+      # this detector firing after the .last-run.json fix: the `attempt()` above
+      # runs Playwright with `PLAYWRIGHT_JSON_OUTPUT_NAME=test-results/results.json`,
+      # so the json reporter drops its report into the very directory this scans,
+      # on every run, green or not. Measured on PR #3877's run (35688244114): the
+      # notice fired on 48 of 48 shards while 47 of them passed 64/64 first try,
+      # and because the two steps below are gated on `present == 'true'`, every
+      # shard also ran payload.mjs and uploaded a summary artifact holding
+      # nothing. A detector that fires always says exactly as much as one that
+      # never fires — and this one is what /fix-ci and the noise hunter read to
+      # decide whether a green run was actually clean.
+      #
+      # Both exclusions are BY NAME, so they hold wherever the reporter is
+      # pointed (shard.sh nests it under test-results/shard-N/). A genuine
+      # retained attempt is a screenshot, trace or video, never either of these.
+      # scripts/tests/ci/payload.test.ts pins the pair together, so a third file
+      # written into this directory cannot quietly re-break it.
+      - name: Detect retained failure artifacts (covers flaky-passed-on-retry)
+        id: pw_artifacts
+        if: always()
+        run: |
+          if [ -n "$(find test-results -mindepth 1 -type f ! -name '.last-run.json' ! -name 'results.json' -print -quit 2>/dev/null)" ]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+            echo "::notice::shard ${{ matrix.shard }} retained failure artifacts (flaky first attempt) — uploading"
+          else
+            echo "present=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      # The SAME failures, in a form the agent driving the PR can act on
+      # directly. The artifact below is for a human opening the run; this is for
+      # the report job, which folds it into the PR comment so that a failure can
+      # be diagnosed WITHOUT downloading any artifact at all.
+      #
+      # It has to happen here, on the shard, because this is the only place the
+      # two inputs exist together: Playwright's json report (per-attempt status,
+      # so a flake is distinguishable from a break) and the `error-context.md`
+      # page snapshot it points at. Both are local files that never reach the
+      # job log.
+      #
+      # Tiny (a few KB), and `|| true` throughout: a shard that cannot summarise
+      # itself still reports its real verdict through the job conclusion.
+      - name: Summarise failures for the PR comment
+        if: ${{ failure() || steps.pw_artifacts.outputs.present == 'true' }}
+        continue-on-error: true
+        run: |
+          node scripts/ci/payload.mjs \
+            --results test-results/results.json \
+            --out "ci-sites-${{ matrix.shard }}.json" || true
+          [ -f "ci-sites-${{ matrix.shard }}.json" ] || echo '[]' > "ci-sites-${{ matrix.shard }}.json"
+
+      - name: Upload failure summary
+        if: ${{ failure() || steps.pw_artifacts.outputs.present == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-sites-${{ matrix.shard }}
+          path: ci-sites-${{ matrix.shard }}.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload Playwright report
+        if: ${{ failure() || steps.pw_artifacts.outputs.present == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report-shard-${{ matrix.shard }}
+          path: |
+            playwright-report/
+            test-results/
+            e2e-serve*.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # The job's GitHub calls per token as ONE greppable log line (scripts/ci/ppap/fleet-token.sh
+      # calls-report) — ranks which jobs burn the NT App's 5,000/h. App mode only; never fails.
+      - name: GitHub calls (NT / PAT)
+        if: always()
+        run: command -v fleet-token >/dev/null 2>&1 && fleet-token calls-report || true

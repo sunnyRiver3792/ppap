@@ -1,0 +1,186 @@
+name: Install (cached)
+description: Setup pnpm + Node, restore node_modules cache, install only on cache miss.
+
+runs:
+  using: composite
+  # NODE_OPTIONS=--no-deprecation on every node-running setup step drops Node
+  # deprecation warnings (e.g. "[DEP0169] DeprecationWarning: url.parse()")
+  # emitted by the third-party setup tooling (setup-node) — CI-log noise we
+  # can't fix at the source. Scoped to setup only, so genuine deprecations in
+  # our own build / test / e2e steps still surface.
+  steps:
+    # pnpm comes from its own standalone release binary, NOT pnpm/action-setup.
+    # The reasoning, the measurements and the platform matrix all live in
+    # scripts/ci/pnpm-binary.sh — one copy, shared with release.yml and
+    # erp-local-stack-matrix.yml, and unit-tested at
+    # scripts/tests/ci/pnpm-binary.test.sh (the platform branches cannot be
+    # proven on any single runner).
+    - name: Resolve pnpm
+      id: pnpm
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Same guard as erp-ci-checks.yml's e2e dispatch: this action is mirrored to
+        # the ppap repos, but the script comes from the erp-namthuan checkout, so
+        # a stale ref would otherwise fail with a bare "No such file".
+        if [ ! -f scripts/ci/pnpm-binary.sh ]; then
+          echo "::error::scripts/ci/pnpm-binary.sh is missing on this ref — rebase the PR onto main."
+          exit 1
+        fi
+        {
+          echo "version=$(bash scripts/ci/pnpm-binary.sh version)"
+          echo "platform=$(bash scripts/ci/pnpm-binary.sh platform)"
+          echo "dir=$HOME/.cache/pnpm-bin"
+        } >> "$GITHUB_OUTPUT"
+
+    # Single-line `path:` on purpose. scripts/gate/ci/cache-paths.mjs finds the
+    # node_modules cache step by scanning for the first block-scalar path entry,
+    # so a second block scalar above it would make the gate audit the wrong
+    # step. (Don't write that marker literally anywhere above it either — the
+    # scan is line-based and will happily match a comment.)
+    # Every cache here goes to the shared R2 cache when the calling workflow sets
+    # CI_CACHE_* (docs/engineering/platform/ppap-ci-fleet.md); unset — the deploy
+    # workflows — it falls back to GitHub's own cache, exactly as before.
+    - name: Restore pnpm binary
+      id: pnpm-bin
+      uses: tespkg/actions-cache@e07e2d4953dc8c020d447363e5064e36d04f3cf9 # v1.10.2
+      env:
+        AWS_ACCESS_KEY_ID: ${{ env.CI_CACHE_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ env.CI_CACHE_SECRET }}
+      with:
+        endpoint: ${{ env.CI_CACHE_ENDPOINT || 'r2.invalid' }}
+        bucket: ${{ env.CI_CACHE_BUCKET || 'unset' }}
+        region: auto
+        path: ${{ steps.pnpm.outputs.dir }}
+        key: pnpm-bin-${{ steps.pnpm.outputs.platform }}-${{ steps.pnpm.outputs.version }}
+
+    # No `if: cache-hit != true` — the script is idempotent, and letting it run
+    # unconditionally is what makes it self-healing: a cache entry that was
+    # evicted mid-save or truncated gets replaced here instead of being trusted.
+    - name: Install pnpm
+      shell: bash
+      env:
+        PNPM_DIR: ${{ steps.pnpm.outputs.dir }}
+      run: |
+        set -euo pipefail
+        bin="$(bash scripts/ci/pnpm-binary.sh install "$PNPM_DIR")"
+        bash scripts/ci/pnpm-binary.sh path-entry "$(dirname "$bin")" >> "$GITHUB_PATH"
+        echo "pnpm $("$bin" --version) → $bin"
+
+    # No `cache: pnpm` here, deliberately. setup-node keys its pnpm-store cache
+    # on hashFiles('pnpm-lock.yaml') and restores with the primary key only (no
+    # restore-keys — see actions/setup-node src/cache-restore.ts, which passes
+    # restoreKeys for yarn berry and nothing else). So it could never help us:
+    #
+    #   - lockfile unchanged → the node_modules cache below HITS, `pnpm install`
+    #     is skipped, and the store is never read. ~447MB and ~10s of download
+    #     per job, for nothing.
+    #   - lockfile changed → node_modules misses AND the store key misses too,
+    #     so `pnpm install` runs against an empty store either way.
+    #
+    # It only paid off when pnpm-workspace.yaml changed while the lockfile did
+    # not, which is a workspace-root edit — rare, and cheap to eat.
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+      env:
+        NODE_OPTIONS: --no-deprecation
+
+    # `path` MUST list every workspace root in pnpm-workspace.yaml. On a cache
+    # HIT the install step below is skipped entirely, so any root missing here
+    # simply has no node_modules for the rest of the job — and the failure is
+    # attributed to whatever runs first. `monolith/*` was missing, and
+    # `monolith/api` (which declares its own @cloudflare/workers-types) failed
+    # with a bare `error TS2688: Cannot find type definition file for
+    # '@cloudflare/workers-types'`. It hid for several PRs because the change
+    # that introduced monolith/* also touched pnpm-lock.yaml, so THAT run was a
+    # cache miss and installed normally; every later run hit the stale cache.
+    #
+    # `pnpm-workspace.yaml` is in the key for the same reason: adding a workspace
+    # root now busts the cache automatically instead of silently reusing an entry
+    # that predates it. (It also busts the bad entries that exist today.)
+    #
+    # RESTORE here, SAVE right after the install below — never at the end of the job. A plain
+    # actions/cache step picks its key now and saves at job end, so whatever the job did to
+    # node_modules in between was stored under a key it no longer matched: an iOS agent lane
+    # (a session that switches branches and rebases) saved a tree missing apis/worklog's
+    # @hono/zod-openapi on NamThuanVnXi/ppap (2026-11-17), and every later macOS job there
+    # restored it, skipped the install and could not boot the local stack (2026-11-20).
+    # The key's platform part. A macOS entry also names the macOS and Xcode versions: node_modules
+    # holds native builds made with that toolchain, and a runner-image bump must not restore a tree
+    # built for the old one. Linux keeps the bare `Linux`, so its existing entries stay valid.
+    - name: Cache key platform
+      id: platform
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = macOS ]; then
+          XCODE="$(xcodebuild -version 2>/dev/null | awk 'NR == 1 { print $2 }')"
+          echo "os=macOS-$(sw_vers -productVersion)-xcode-${XCODE:-none}" >> "$GITHUB_OUTPUT"
+        else
+          echo "os=$RUNNER_OS" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore node_modules cache
+      id: cache
+      uses: tespkg/actions-cache/restore@e07e2d4953dc8c020d447363e5064e36d04f3cf9 # v1.10.2
+      with:
+        endpoint: ${{ env.CI_CACHE_ENDPOINT || 'r2.invalid' }}
+        bucket: ${{ env.CI_CACHE_BUCKET || 'unset' }}
+        region: auto
+        path: |
+          node_modules
+          apis/*/node_modules
+          apps/web/*/*/node_modules
+          packages/*/node_modules
+          monolith/*/node_modules
+          scripts/node_modules
+        key: pnpm-modules-${{ steps.platform.outputs.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml') }}
+      env:
+        NODE_OPTIONS: --no-deprecation
+        AWS_ACCESS_KEY_ID: ${{ env.CI_CACHE_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ env.CI_CACHE_SECRET }}
+
+    - name: Install dependencies
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        NODE_OPTIONS: --no-deprecation
+      run: pnpm install --frozen-lockfile --prefer-offline
+
+    # node_modules now matches pnpm-lock.yaml: installed above, or restored under a key that
+    # hashes it. Without this, pnpm 11's verifyDepsBeforeRun re-verified all ~1,634 lockfile
+    # entries on every job's first `pnpm run` (8–12s a job, ppap run 50210359827) — the
+    # reason scripts/ci/e2e/ci-boot.sh and erp-ci-native-batch.yml already turn it off.
+    - name: Skip pnpm's pre-run dependency check
+      shell: bash
+      run: echo "pnpm_config_verify_deps_before_run=false" >> "$GITHUB_ENV"
+
+    # A sparse checkout installs only the workspaces it holds; saving that under the full key
+    # is the same poisoning as above, so it is never saved.
+    - name: Check the checkout is whole
+      id: whole
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: echo "sparse=$(git config --bool core.sparseCheckout || echo false)" >> "$GITHUB_OUTPUT"
+
+    - name: Save node_modules cache
+      if: steps.cache.outputs.cache-hit != 'true' && steps.whole.outputs.sparse != 'true'
+      uses: tespkg/actions-cache/save@e07e2d4953dc8c020d447363e5064e36d04f3cf9 # v1.10.2
+      with:
+        endpoint: ${{ env.CI_CACHE_ENDPOINT || 'r2.invalid' }}
+        bucket: ${{ env.CI_CACHE_BUCKET || 'unset' }}
+        region: auto
+        path: |
+          node_modules
+          apis/*/node_modules
+          apps/web/*/*/node_modules
+          packages/*/node_modules
+          monolith/*/node_modules
+          scripts/node_modules
+        # The restore step's key: this action has no cache-primary-key output.
+        key: pnpm-modules-${{ steps.platform.outputs.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml') }}
+      env:
+        NODE_OPTIONS: --no-deprecation
+        AWS_ACCESS_KEY_ID: ${{ env.CI_CACHE_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ env.CI_CACHE_SECRET }}

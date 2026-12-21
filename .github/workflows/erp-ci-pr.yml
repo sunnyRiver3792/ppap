@@ -1,0 +1,1272 @@
+name: ERP · CI · PR · Lint · Typecheck · Test · E2E
+
+# PR CI entrypoint. Triggered cross-repo by erp-namthuan/.github/workflows/
+# pr-triage-and-ci-dispatch.yml via repository_dispatch[ci]; workflow_dispatch is the
+# manual re-run escape hatch. The actual job graph (biome / typecheck /
+# lint / test / e2e-shards) lives in erp-ci-checks.yml (reusable workflow_call)
+# — this file just wires that graph to the PR-CI trigger surface and pings
+# the Check Run back on completion.
+#
+# Uses a pooled PAT (same pool as deploy/sync, ppap-side copy). It must have
+# Checks:R/W on erp-namthuan so the `report` job can PATCH the Check Run.
+# Note: this collapses the fork-safety boundary that a separate CI_PAT
+# would have provided — see the trade-off note in docs/engineering/platform/ppap-secrets.md § PAT_TOKEN_POOL.
+
+run-name: "${{ (github.event.client_payload.pr_number || inputs.pr_number) && format('ERP · CI · PR #{0} · {1}', github.event.client_payload.pr_number || inputs.pr_number, github.event.client_payload.title || 'manual rerun') || 'ERP · CI · manual · main' }}${{ github.event.client_payload.token && format(' · {0}', github.event.client_payload.token) || '' }}"
+
+on:
+  repository_dispatch:
+    types: [ci]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number on NamThuanVn/erp-namthuan to (re)run CI for. Leave EMPTY to smoke-test the full CI graph against erp-namthuan main.'
+        required: false
+        type: string
+      e2e_shards:
+        description: 'Override default Playwright shard count for a manual re-run (leave empty to use erp-ci-checks.yml default).'
+        required: false
+        type: number
+      fleet:
+        description: 'Comma-separated owner/repo ppap list to borrow idle e2e capacity from (the erp-namthuan variable PPAP_CI_REPOS). Empty ⇒ scripts/ci/fanout.mjs reads PPAP_CI_REPOS itself, so a manual run fans out like PR CI.'
+        required: false
+        default: ''
+        type: string
+
+permissions: read-all
+
+concurrency:
+  group: ci-${{ github.event.client_payload.pr_number || inputs.pr_number }}
+  cancel-in-progress: true
+
+env:
+  PRIVATE_REPO: NamThuanVn/erp-namthuan
+
+jobs:
+  # Echo the source pull request on erp-namthuan (this run has no PR context of
+  # its own — it's fired cross-repo via repository_dispatch). Prints to the log
+  # and the run's Summary so reviewers can jump straight to the PR being tested.
+  source-pr:
+    name: Source PR
+    runs-on: ubuntu-latest
+    outputs:
+      # A failed-only run's plan (scripts/ci/rerun.mjs), handed to erp-ci-checks.yml as `rerun`.
+      rerun: ${{ steps.rerun.outputs.rerun }}
+    steps:
+      # PAT pool: pick whichever pooled account still has REST quota. ONE account's
+      # 5,000/hr used to cover the whole agent fleet, every fleet CI status post, the
+      # deploy graph AND the PR CI dispatcher — when it ran dry, even human PR CI
+      # could not be dispatched (`API rate limit exceeded for user ID 286265802`,
+      # ppap run 32333654329). `GET /rate_limit` does NOT count against the limit, so
+      # probing every token is free. Inlined rather than calling
+      # `scripts/ci/ppap/pat-pool.sh` (the canonical copy — keep the two in step)
+      # because a private-repo checkout itself needs a token, so the pool cannot live
+      # behind it.
+      #
+      # PAT_TOKEN_POOL is the ONLY source — the single-PAT fallback was retired once
+      # the pool was live in all 8 stores (#2611 shipped it, this removed it). That is
+      # deliberate: a fallback meant a mis-set pool silently reverted the whole system
+      # to one account's quota, i.e. straight back to the outage above, looking healthy
+      # the entire time. Now a missing pool fails the job loudly instead.
+      - name: Resolve PAT from pool
+        env:
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+          AUTH_MODE: ${{ vars.FLEET_AUTH_MODE }}
+          APP_ID: ${{ secrets.FLEET_APP_ID }}
+          APP_KEY: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+          # A batch job's PAT budgets from its coordinator (scripts/ci/ppap/fleet-token.sh hint); empty otherwise.
+          FLEET_PAT_HINT: ${{ github.event.client_payload.ctx.pat_hint }}
+        run: |
+          set -uo pipefail
+          if [ "${AUTH_MODE:-pat}" = app ]; then
+            # GitHub App mode (docs/engineering/platform/ppap-github-app.md): one App
+            # installed on every fleet org instead of the pooled user PATs. Mint the
+            # NamThuanVn installation's token here (the checkout needs it), then fetch
+            # scripts/ci/ppap/fleet-token.sh from main and let it install the `gh`
+            # wrapper + git helper that hand every later call its own org's token.
+            D="$RUNNER_TEMP/fleet-app"; mkdir -p "$D/tokens"; chmod 700 "$D" "$D/tokens"
+            B64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+            KEY=$(mktemp); chmod 600 "$KEY"; printf '%s\n' "$APP_KEY" > "$KEY"; NOW=$(date +%s)
+            JWT="$(printf '{"alg":"RS256","typ":"JWT"}' | B64).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW-60)) $((NOW+540)) "$APP_ID" | B64)"
+            JWT="$JWT.$(printf '%s' "$JWT" | openssl dgst -sha256 -sign "$KEY" | B64)"; rm -f "$KEY"
+            ID=$(curl -sf -m 20 -H "Authorization: Bearer $JWT" https://api.github.com/orgs/NamThuanVn/installation | jq -r '.id // empty')
+            TOK=$(curl -sf -m 20 -X POST -H "Authorization: Bearer $JWT" "https://api.github.com/app/installations/${ID:-0}/access_tokens")
+            BEST=$(printf '%s' "$TOK" | jq -r '.token // empty'); EXP=$(printf '%s' "$TOK" | jq -r '.expires_at // empty | fromdateiso8601')
+            [ -n "$BEST" ] || { echo "::error::FLEET_AUTH_MODE=app but no App token for NamThuanVn — check FLEET_APP_ID / FLEET_APP_PRIVATE_KEY on this repo and that the App is installed (ppap-github-app.md)"; exit 1; }
+            echo "::add-mask::$BEST"
+            printf '%s %s\n' "$EXP" "$BEST" > "$D/tokens/NamThuanVn"
+            # raw.githubusercontent.com costs no REST quota; the contents API costs one NT call per job
+            # (about 80 jobs per PR). The contents API stays as the fallback.
+            curl -sf -m 20 -H "Authorization: Bearer $BEST" -o "$D/fleet-token.sh" \
+              'https://raw.githubusercontent.com/NamThuanVn/erp-namthuan/main/scripts/ci/ppap/fleet-token.sh' \
+              || curl -sf -m 20 -H "Authorization: Bearer $BEST" -H 'Accept: application/vnd.github.raw' -o "$D/fleet-token.sh" \
+              'https://api.github.com/repos/NamThuanVn/erp-namthuan/contents/scripts/ci/ppap/fleet-token.sh?ref=main' \
+              || { echo "::error::could not fetch scripts/ci/ppap/fleet-token.sh from main"; exit 1; }
+            FLEET_APP_ID="$APP_ID" FLEET_APP_KEY="$APP_KEY" FLEET_APP_DIR="$D" bash "$D/fleet-token.sh" setup || exit 1
+            # actions/checkout spends one GET /repos/{owner}/{repo}/hash-algorithm per checkout of a
+            # branch, on the token it is given. A checkout that persists no credentials only reads,
+            # so it takes a pooled PAT (CHECKOUT_PAT) for that call; git writes stay on the App.
+            CO=$(FLEET_APP_DIR="$D" "$D/bin/fleet-token" spill NamThuanVn api repos/NamThuanVn/erp-namthuan/hash-algorithm 2>/dev/null) || CO=''
+            if [ -n "$CO" ]; then echo "::add-mask::$CO"; echo "CHECKOUT_PAT=$CO" >> "$GITHUB_ENV"; fi
+            LOGIN='namthuan-erp-fleet[bot]'
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; echo "FLEET_AUTH_MODE=app"; } >> "$GITHUB_ENV"
+            echo "GitHub App -> @$LOGIN"
+          else
+            POOL=$(printf '%s\n' "${PAT_POOL:-}" | tr ',' '\n' | tr -d '[:blank:]' | grep -v '^$')
+            # Shuffle before the scan so EQUAL budgets tie-break evenly. The `-gt` below
+            # keeps the FIRST token on a tie, and a rested pool is ALL ties — every
+            # account reads 5000 — so one account served every job while the rest idled,
+            # which is the concentration the pool exists to prevent. Jobs shuffle
+            # independently, so a fan-out spreads instead of stampeding onto one token.
+            POOL=$(printf '%s\n' "$POOL" | while IFS= read -r T; do printf '%s\t%s\n' "$RANDOM" "$T"; done | sort -n | cut -f2-)
+            # The budget comes from the X-RateLimit headers of a REAL call (GET /user, which
+            # also names the account), never from /rate_limit: for these accounts that
+            # endpoint reports 0 used while real calls show hundreds (2026-10-08, it2nt:
+            # /rate_limit 0 vs /user 916), so every job saw a 5000-each tie and piled onto
+            # one account until GitHub refused it. Stop at the first account with GOOD calls
+            # left — still about one call per job, and the login comes with it.
+            GOOD=1500; BEST=''; BEST_REM=-1; LOGIN=''; BODY=$(mktemp)
+            while IFS= read -r T; do
+              [ -n "$T" ] || continue
+              echo "::add-mask::$T"
+              H=$(curl -s -m 15 -D - -o "$BODY" -H "Authorization: Bearer $T" https://api.github.com/user) || continue
+              R=$(printf '%s\n' "$H" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-ratelimit-remaining"{print $2}' | tail -n1)
+              case "$R" in ''|*[!0-9]*) continue ;; esac
+              L=$(jq -r '.login // empty' "$BODY" 2>/dev/null)
+              [ -n "$L" ] || continue
+              if [ "$R" -gt "$BEST_REM" ]; then BEST="$T"; BEST_REM="$R"; LOGIN="$L"; fi
+              [ "$R" -ge "$GOOD" ] && break
+            done <<< "$POOL"
+            rm -f "$BODY"
+            [ -n "$BEST" ] || { echo "::error::PAT_TOKEN_POOL is unset/empty on this repo, or every token in it was unreachable — see docs/engineering/platform/ppap-secrets.md § PAT_TOKEN_POOL"; exit 1; }
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; } >> "$GITHUB_ENV"
+            echo "PAT pool -> @$LOGIN ($BEST_REM core remaining)"
+            if [ "$BEST_REM" -lt 500 ]; then
+              echo "::warning::best pooled PAT has only $BEST_REM core calls left — add another account to PAT_TOKEN_POOL"
+            fi
+          fi
+          exit 0
+
+      - name: Print source PR
+        env:
+          PR: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          TITLE: ${{ github.event.client_payload.title }}
+          SHA: ${{ github.event.client_payload.head_sha }}
+          ACTOR: ${{ github.event.client_payload.triggered_by }}
+        run: |
+          URL="https://github.com/${{ env.PRIVATE_REPO }}/pull/${PR}"
+          echo "Source PR: #${PR} — ${TITLE:-<no title>}"
+          echo "  ${URL}"
+          echo "  head_sha: ${SHA:-n/a} · triggered_by: ${ACTOR:-n/a}"
+          {
+            echo "### Source pull request"
+            echo ""
+            echo "- **PR:** [#${PR}](${URL}) — ${TITLE:-_no title_}"
+            echo "- **Head SHA:** \`${SHA:-n/a}\`"
+            echo "- **Triggered by:** ${ACTOR:-n/a}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Re-post the pending CI status so its Details link points at THIS run
+      # instead of the generic /actions list the dispatcher had to use
+      # (repository_dispatch is fire-and-forget — only the run knows its id).
+      # `status_context` lets ONE pull request carry SEVERAL independent CI
+      # runs. A commit status is keyed by its context, so N runs all posting
+      # `CI` overwrite each other and the PR shows one ambiguous check for N
+      # runs — which is exactly what a 5-way verification fan-out looked like
+      # before this. A dispatcher that sends no context keeps plain `CI`, so
+      # every ordinary PR is untouched.
+      - name: Point CI status at this run
+        if: github.event.client_payload.head_sha
+        env:
+          GH_TOKEN: ${{ env.RESOLVED_PAT }}
+          HEAD_SHA: ${{ github.event.client_payload.head_sha }}
+          STATUS_CONTEXT: ${{ github.event.client_payload.status_context || 'CI' }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Non-fatal: the dispatcher already posted this context as pending, so
+          # a refusal here (e.g. GitHub's per-account secondary rate limit) only
+          # costs the Details link — it must not fail the whole run.
+          if gh api repos/${{ env.PRIVATE_REPO }}/statuses/"$HEAD_SHA" \
+               -f state=pending \
+               -f context="$STATUS_CONTEXT" \
+               -f description="Running on ppap" \
+               -f target_url="$RUN_URL" >/dev/null; then
+            echo "✓ Pending $STATUS_CONTEXT status now targets $RUN_URL"
+          else
+            echo "::warning::could not re-point the pending $STATUS_CONTEXT status at this run — the dispatcher's pending status stands"
+          fi
+
+      # FAILED-ONLY: a push after a failed run reruns only what that run did not pass, plus the tests
+      # the push changed (scripts/ci/rerun.mjs plan, from the run log's last row and the compare to
+      # its head). Every step is continue-on-error: any failure leaves `rerun` empty, a full run.
+      # main's scripts, never the PR's: the plan decides what the PR's own run tests.
+      - name: Pick the rerun script ref
+        id: rerun_ref
+        if: github.event.client_payload.head_sha && github.event.client_payload.pr_number
+        continue-on-error: true
+        env:
+          PAT: ${{ env.RESOLVED_PAT }}
+        run: |
+          set -uo pipefail
+          # The commit, not the ref name: actions/checkout skips its hash-algorithm REST call for a sha.
+          SHA=$(git ls-remote "https://x-access-token:${PAT}@github.com/${PRIVATE_REPO}.git" refs/heads/main | cut -f1)
+          echo "ref=${SHA:-main}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the rerun script
+        if: github.event.client_payload.head_sha && github.event.client_payload.pr_number
+        continue-on-error: true
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          token: ${{ env.CHECKOUT_PAT || env.RESOLVED_PAT }}
+          ref: ${{ steps.rerun_ref.outputs.ref }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+
+      - name: Plan a failed-only rerun
+        id: rerun
+        if: github.event.client_payload.head_sha && github.event.client_payload.pr_number
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ env.RESOLVED_PAT }}
+          PR: ${{ github.event.client_payload.pr_number }}
+          HEAD_SHA: ${{ github.event.client_payload.head_sha }}
+          STATUS_CONTEXT: ${{ github.event.client_payload.status_context || 'CI' }}
+        run: |
+          set -uo pipefail
+          [ -f scripts/ci/rerun.mjs ] || { echo "· no scripts/ci/rerun.mjs — a full run"; exit 0; }
+          BODY=''
+          CID=$(gh api "repos/$PRIVATE_REPO/issues/$PR/comments" --paginate \
+            --jq '[.[] | select(.body|startswith("<!-- ci-report -->"))][0].id' 2>/dev/null | grep -v '^null$' | head -1)
+          if [ -n "${CID:-}" ]; then
+            BODY=$(gh api "repos/$PRIVATE_REPO/issues/comments/$CID" --jq .body 2>/dev/null || true)
+          fi
+          PREV=$(printf '%s' "$BODY" | node scripts/ci/rerun.mjs prev-head)
+          BRANCH=$(gh api "repos/$PRIVATE_REPO/pulls/$PR" --jq .head.ref 2>/dev/null || true)
+          CMP="$RUNNER_TEMP/rerun-compare.json"
+          echo '{}' > "$CMP"
+          # The PR's own files: a merge from main brings main's files into the compare (rerun.mjs pushFiles).
+          PRF="$RUNNER_TEMP/rerun-pr-files.json"
+          echo 'null' > "$PRF"
+          if [ -n "$PREV" ]; then
+            gh api "repos/$PRIVATE_REPO/compare/$PREV...$HEAD_SHA" \
+              --jq '{status, files: [.files[] | {filename, status}]}' > "$CMP" 2>/dev/null || echo '{}' > "$CMP"
+            gh api "repos/$PRIVATE_REPO/pulls/$PR/files?per_page=100" --paginate \
+              --jq '.[] | {filename, status}' 2>/dev/null | jq -s . > "$PRF.tmp" && mv "$PRF.tmp" "$PRF" || echo 'null' > "$PRF"
+          fi
+          printf '%s' "$BODY" | node scripts/ci/rerun.mjs plan --head "$HEAD_SHA" \
+            --context "$STATUS_CONTEXT" --branch "$BRANCH" --compare "$CMP" --pr-files "$PRF" | tee -a "$GITHUB_OUTPUT"
+
+      # The job's GitHub calls per token as ONE greppable log line (scripts/ci/ppap/fleet-token.sh
+      # calls-report) — ranks which jobs burn the NT App's 5,000/h. App mode only; never fails.
+      - name: GitHub calls (NT / PAT)
+        if: always()
+        run: command -v fleet-token >/dev/null 2>&1 && fleet-token calls-report || true
+
+  # Run the CI graph. erp-ci-checks.yml lives in the same repo and exposes one
+  # verdict per suite (gates, typecheck, lint, test, e2e, native) as a workflow_call
+  # output, so the report job below can build a per-suite summary without
+  # re-querying the API. Every suite runs as shards fanned out to the fleet.
+  #
+  # A PR (repository_dispatch, or workflow_dispatch WITH a number) checks out
+  # refs/pull/<N>/merge — the merge commit GitHub computes between the PR head
+  # and base, mirroring what `pull_request` would test (absent on a merge
+  # conflict → checkout fails → the report surfaces a "resolve conflict" hint).
+  # A manual workflow_dispatch with NO number checks out erp-namthuan `main`
+  # instead, so the full CI graph can be smoke-tested without opening a PR.
+  checks:
+    # After source-pr, which plans a failed-only run; `!cancelled()` so a failed source-pr still runs
+    # CI, in full.
+    needs: source-pr
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/erp-ci-checks.yml
+    with:
+      checkout_ref: ${{ (github.event.client_payload.pr_number || inputs.pr_number) && format('refs/pull/{0}/merge', github.event.client_payload.pr_number || inputs.pr_number) || 'main' }}
+      # DESIRED shard count. The effective count is min(this, capacity) —
+      # erp-ci-checks.yml's e2e job borrows idle fleet repos for the surplus,
+      # so this can exceed one org's ~14-shard ceiling. Empty ⇒ erp-ci-checks.yml's
+      # own default.
+      # 48, not 32: fan-out recruits ceil(total/WORKER_SLOTS) hosts, so this is
+      # 6 of the ~15 idle fleet repos and leaves the rest for concurrent PRs.
+      # Measured at 32 (ppap run 33893945508): 32 shards, mean 240s, max 376s,
+      # e2e leg 413s of a 700s run. Going 14 → 32 scaled nearly linearly
+      # (per-shard ~520s → ~240s), so there is headroom left; the floor is each
+      # shard's fixed cost (~30s of install + artifact restore, plus the stack
+      # boot), which is why this stops at 64. Shorter shards also
+      # shrink the slow-shard tail that sets the batch job's 40-minute ceiling.
+      # 64, not 48: Playwright splits by test COUNT into contiguous chunks, so the
+      # slow sourcing specs all land in one shard, and at 48 it ran 21-23 min
+      # against the 22-min globalTimeout (production deploy 44224150620).
+      # Revert to 48 here if concurrent PRs start finding the fleet busy.
+      e2e_shards: ${{ fromJSON(inputs.e2e_shards || '64') }}
+      # The fleet this run may borrow capacity from, forwarded by the private
+      # dispatcher (which owns PPAP_CI_REPOS). A manual workflow_dispatch
+      # usually leaves it empty; scripts/ci/fanout.mjs then reads PPAP_CI_REPOS
+      # itself. Before that fallback an empty list collapsed every shard onto
+      # this one repo, so a manual main run never touched the fleet.
+      fleet: ${{ github.event.client_payload.fleet || inputs.fleet }}
+      pr_number: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+      head_sha: ${{ github.event.client_payload.head_sha }}
+      # A PR runs only the tests its change can reach (decided 2026-12-18): e2e through
+      # scripts/ci/e2e/plan.sh (the zone's specs + cross-zone; a shared package, the
+      # dispatcher or a cross-cutting leaf → the full suite), Vitest through
+      # scripts/ci/checks/plan.mjs `scope` (the packages owning, depending on or
+      # reading a changed file). Repo gates, lint and typecheck stay full.
+      #
+      # This reverses #3722 (every PR full), whose hole was a green PR on a red suite.
+      # What closes that hole now is the staging deploy gate: every staging batch
+      # (STAGING_DEPLOY_BATCH merges, default 10) runs the FULL suite before it builds,
+      # and a red gate dispatches erp-deploy-rescue.yml to fix it — the same loop a
+      # production deploy has. The daily full run on main and the police patrol stay.
+      #
+      # Only a PR run narrows: a manual run on main (no PR number) stays full.
+      e2e_changed_only: ${{ (github.event.client_payload.pr_number || inputs.pr_number) && true || false }}
+      checks_scoped: ${{ (github.event.client_payload.pr_number || inputs.pr_number) && true || false }}
+      # The two narrow exceptions to the above: a PR whose every changed file is
+      # under apps/mobile/, or is markdown (no build, typecheck or e2e reads it),
+      # has no web or backend code to break, so it skips the checks fan-out and
+      # e2e (both report success) and runs only the repo gates, plus the native
+      # iOS / Android jobs for the platforms it touches. One file anywhere else
+      # and the full graph runs as above. See scripts/ci/native/scope.sh.
+      # A third, narrower one: when the rest of the diff is CI, fleet, gate or harness
+      # tooling the e2e chain never reads (scripts/{ci,agent,gate,ba,tests}, .claude,
+      # .github), the checks run and only e2e is skipped (scope.sh e2e=false). Never scoped.
+      run_native: true
+      rerun: ${{ needs.source-pr.outputs.rerun }}
+    secrets:
+      PAT_TOKEN_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+      FLEET_APP_ID: ${{ secrets.FLEET_APP_ID }}
+      FLEET_APP_PRIVATE_KEY: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+      ERP_HUB_CLIENT_ID_STAGING: ${{ secrets.ERP_HUB_CLIENT_ID_STAGING }}
+      ERP_HUB_CLIENT_SECRET_STAGING: ${{ secrets.ERP_HUB_CLIENT_SECRET_STAGING }}
+      ERP_HUB_CLIENT_ID_PRODUCTION: ${{ secrets.ERP_HUB_CLIENT_ID_PRODUCTION }}
+      ERP_HUB_CLIENT_SECRET_PRODUCTION: ${{ secrets.ERP_HUB_CLIENT_SECRET_PRODUCTION }}
+      CI_CACHE_KEY_ID: ${{ secrets.CI_CACHE_KEY_ID }}
+      CI_CACHE_SECRET: ${{ secrets.CI_CACHE_SECRET }}
+
+  # Publishes each check job's failures to the PR AS THAT JOB FINISHES, instead
+  # of making the agent driving the PR wait for `report` below.
+  #
+  # `report` needs: [checks], so it cannot exist until every job has finished.
+  # Measured on a real ~10.5-minute run: typecheck was final 7m51s before the
+  # report comment appeared, vitest/gates/lint 5m40s before. All of that was
+  # dead time for whoever was driving the PR — and the agent fleet spends it on
+  # every attempt of every item.
+  #
+  # Deliberately a WATCHER with no `needs:`, rather than a publish step inside
+  # each job. A per-job step would have to capture that job's own stdout
+  # (`cmd | tee log`), and Actions' default shell is `bash -e {0}` with pipefail
+  # OFF — so every such call site that forgot `set -o pipefail` would silently
+  # turn a failing job green. A hole in the gate is a far worse outcome than a
+  # slow round trip, so nothing about the existing jobs is touched: this reads
+  # their logs through the same API the report job already uses.
+  #
+  # Never gates anything. It has no dependants, always exits 0, and its comments
+  # are deleted by `report`. If it dies, CI behaves exactly as it did before.
+  progress:
+    name: Publish CI progress
+    if: ${{ (github.event.client_payload.pr_number || inputs.pr_number) && !cancelled() }}
+    runs-on: ubuntu-latest
+    # Comfortably past the e2e leg's own ceiling, so the watcher is still alive
+    # to report the last job; it exits on its own once every watched job is done.
+    timeout-minutes: 45
+    steps:
+      - name: Resolve PAT from pool
+        env:
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+          AUTH_MODE: ${{ vars.FLEET_AUTH_MODE }}
+          APP_ID: ${{ secrets.FLEET_APP_ID }}
+          APP_KEY: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+          # A batch job's PAT budgets from its coordinator (scripts/ci/ppap/fleet-token.sh hint); empty otherwise.
+          FLEET_PAT_HINT: ${{ github.event.client_payload.ctx.pat_hint }}
+        run: |
+          set -uo pipefail
+          if [ "${AUTH_MODE:-pat}" = app ]; then
+            # GitHub App mode (docs/engineering/platform/ppap-github-app.md): one App
+            # installed on every fleet org instead of the pooled user PATs. Mint the
+            # NamThuanVn installation's token here (the checkout needs it), then fetch
+            # scripts/ci/ppap/fleet-token.sh from main and let it install the `gh`
+            # wrapper + git helper that hand every later call its own org's token.
+            D="$RUNNER_TEMP/fleet-app"; mkdir -p "$D/tokens"; chmod 700 "$D" "$D/tokens"
+            B64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+            KEY=$(mktemp); chmod 600 "$KEY"; printf '%s\n' "$APP_KEY" > "$KEY"; NOW=$(date +%s)
+            JWT="$(printf '{"alg":"RS256","typ":"JWT"}' | B64).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW-60)) $((NOW+540)) "$APP_ID" | B64)"
+            JWT="$JWT.$(printf '%s' "$JWT" | openssl dgst -sha256 -sign "$KEY" | B64)"; rm -f "$KEY"
+            ID=$(curl -sf -m 20 -H "Authorization: Bearer $JWT" https://api.github.com/orgs/NamThuanVn/installation | jq -r '.id // empty')
+            TOK=$(curl -sf -m 20 -X POST -H "Authorization: Bearer $JWT" "https://api.github.com/app/installations/${ID:-0}/access_tokens")
+            BEST=$(printf '%s' "$TOK" | jq -r '.token // empty'); EXP=$(printf '%s' "$TOK" | jq -r '.expires_at // empty | fromdateiso8601')
+            [ -n "$BEST" ] || { echo "::error::FLEET_AUTH_MODE=app but no App token for NamThuanVn — check FLEET_APP_ID / FLEET_APP_PRIVATE_KEY on this repo and that the App is installed (ppap-github-app.md)"; exit 1; }
+            echo "::add-mask::$BEST"
+            printf '%s %s\n' "$EXP" "$BEST" > "$D/tokens/NamThuanVn"
+            # raw.githubusercontent.com costs no REST quota; the contents API costs one NT call per job
+            # (about 80 jobs per PR). The contents API stays as the fallback.
+            curl -sf -m 20 -H "Authorization: Bearer $BEST" -o "$D/fleet-token.sh" \
+              'https://raw.githubusercontent.com/NamThuanVn/erp-namthuan/main/scripts/ci/ppap/fleet-token.sh' \
+              || curl -sf -m 20 -H "Authorization: Bearer $BEST" -H 'Accept: application/vnd.github.raw' -o "$D/fleet-token.sh" \
+              'https://api.github.com/repos/NamThuanVn/erp-namthuan/contents/scripts/ci/ppap/fleet-token.sh?ref=main' \
+              || { echo "::error::could not fetch scripts/ci/ppap/fleet-token.sh from main"; exit 1; }
+            FLEET_APP_ID="$APP_ID" FLEET_APP_KEY="$APP_KEY" FLEET_APP_DIR="$D" bash "$D/fleet-token.sh" setup || exit 1
+            # actions/checkout spends one GET /repos/{owner}/{repo}/hash-algorithm per checkout of a
+            # branch, on the token it is given. A checkout that persists no credentials only reads,
+            # so it takes a pooled PAT (CHECKOUT_PAT) for that call; git writes stay on the App.
+            CO=$(FLEET_APP_DIR="$D" "$D/bin/fleet-token" spill NamThuanVn api repos/NamThuanVn/erp-namthuan/hash-algorithm 2>/dev/null) || CO=''
+            if [ -n "$CO" ]; then echo "::add-mask::$CO"; echo "CHECKOUT_PAT=$CO" >> "$GITHUB_ENV"; fi
+            LOGIN='namthuan-erp-fleet[bot]'
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; echo "FLEET_AUTH_MODE=app"; } >> "$GITHUB_ENV"
+            echo "GitHub App -> @$LOGIN"
+          else
+            POOL=$(printf '%s\n' "${PAT_POOL:-}" | tr ',' '\n' | tr -d '[:blank:]' | grep -v '^$')
+            # Shuffle before the scan so EQUAL budgets tie-break evenly. The `-gt` below
+            # keeps the FIRST token on a tie, and a rested pool is ALL ties — every
+            # account reads 5000 — so one account served every job while the rest idled,
+            # which is the concentration the pool exists to prevent. Jobs shuffle
+            # independently, so a fan-out spreads instead of stampeding onto one token.
+            POOL=$(printf '%s\n' "$POOL" | while IFS= read -r T; do printf '%s\t%s\n' "$RANDOM" "$T"; done | sort -n | cut -f2-)
+            # The budget comes from the X-RateLimit headers of a REAL call (GET /user, which
+            # also names the account), never from /rate_limit: for these accounts that
+            # endpoint reports 0 used while real calls show hundreds (2026-10-08, it2nt:
+            # /rate_limit 0 vs /user 916), so every job saw a 5000-each tie and piled onto
+            # one account until GitHub refused it. Stop at the first account with GOOD calls
+            # left — still about one call per job, and the login comes with it.
+            GOOD=1500; BEST=''; BEST_REM=-1; LOGIN=''; BODY=$(mktemp)
+            while IFS= read -r T; do
+              [ -n "$T" ] || continue
+              echo "::add-mask::$T"
+              H=$(curl -s -m 15 -D - -o "$BODY" -H "Authorization: Bearer $T" https://api.github.com/user) || continue
+              R=$(printf '%s\n' "$H" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-ratelimit-remaining"{print $2}' | tail -n1)
+              case "$R" in ''|*[!0-9]*) continue ;; esac
+              L=$(jq -r '.login // empty' "$BODY" 2>/dev/null)
+              [ -n "$L" ] || continue
+              if [ "$R" -gt "$BEST_REM" ]; then BEST="$T"; BEST_REM="$R"; LOGIN="$L"; fi
+              [ "$R" -ge "$GOOD" ] && break
+            done <<< "$POOL"
+            rm -f "$BODY"
+            [ -n "$BEST" ] || { echo "::error::PAT_TOKEN_POOL is unset/empty on this repo, or every token in it was unreachable — see docs/engineering/platform/ppap-secrets.md § PAT_TOKEN_POOL"; exit 1; }
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; } >> "$GITHUB_ENV"
+            echo "PAT pool -> @$LOGIN ($BEST_REM core remaining)"
+            if [ "$BEST_REM" -lt 500 ]; then
+              echo "::warning::best pooled PAT has only $BEST_REM core calls left — add another account to PAT_TOKEN_POOL"
+            fi
+          fi
+          exit 0
+
+      # Same race as the report job's: the PR can merge mid-run and take
+      # refs/pull/N/merge with it. Fall back to main rather than fail the watcher.
+      # Runs BEFORE the ppap checkout: that checkout persists this run's own
+      # github.token as an http extraheader in the workspace's .git/config, which
+      # git sends in place of the URL's credentials — so an ls-remote of
+      # erp-namthuan from inside it answers "Repository not found" (exit 128).
+      - name: Pick the scripts ref
+        id: scripts_ref
+        env:
+          PR: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          PAT: ${{ env.RESOLVED_PAT }}
+        run: |
+          set -uo pipefail
+          # Emit the commit, not the ref name: actions/checkout skips its
+          # GET /repos/{o}/{r}/hash-algorithm REST call only for a full sha.
+          URL="https://x-access-token:${PAT}@github.com/${PRIVATE_REPO}.git"
+          REF=main
+          SHA=$(git ls-remote "$URL" refs/heads/main | cut -f1)
+          if [ -n "${PR:-}" ]; then
+            M=$(git ls-remote "$URL" "refs/pull/${PR}/merge" | cut -f1)
+            if [ -n "$M" ]; then REF="refs/pull/${PR}/merge"; SHA="$M"; fi
+          fi
+          echo "ref=${SHA:-$REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout ppap (for scripts/ci)
+        uses: actions/checkout@v5
+
+      - name: Check out erp-namthuan scripts
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ steps.scripts_ref.outputs.ref }}
+          token: ${{ env.RESOLVED_PAT }}
+          path: erp
+          # scripts/agent/board/lib: the fleet hub client progress.mjs reads.
+          sparse-checkout: |
+            scripts/ci
+            scripts/agent/board/lib
+
+      - name: Watch jobs and publish parts
+        continue-on-error: true
+        env:
+          # Two tokens by role, same split the report job uses: the run's own
+          # token reads this repo's job logs, the pooled PAT writes the comment
+          # on the private repo.
+          GH_TOKEN: ${{ env.RESOLVED_PAT }}
+          SELF_TOKEN: ${{ github.token }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          # The ERP fleet hub (scripts/agent/board/lib/hub.mjs).
+          ERP_HUB_ENV: ${{ vars.ERP_HUB_ENV }}
+          ERP_HUB_CLIENT_ID_STAGING: ${{ secrets.ERP_HUB_CLIENT_ID_STAGING }}
+          ERP_HUB_CLIENT_SECRET_STAGING: ${{ secrets.ERP_HUB_CLIENT_SECRET_STAGING }}
+          ERP_HUB_CLIENT_ID_PRODUCTION: ${{ secrets.ERP_HUB_CLIENT_ID_PRODUCTION }}
+          ERP_HUB_CLIENT_SECRET_PRODUCTION: ${{ secrets.ERP_HUB_CLIENT_SECRET_PRODUCTION }}
+        run: |
+          node erp/scripts/ci/progress.mjs \
+            --pr "${{ github.event.client_payload.pr_number || inputs.pr_number }}" \
+            --sha "${{ github.event.client_payload.head_sha }}" \
+            --run-id "${{ github.run_id }}" \
+            --repo "${{ github.repository }}" \
+            --private-repo "${{ env.PRIVATE_REPO }}"
+
+      # The job's GitHub calls per token as ONE greppable log line (scripts/ci/ppap/fleet-token.sh
+      # calls-report) — ranks which jobs burn the NT App's 5,000/h. App mode only; never fails.
+      - name: GitHub calls (NT / PAT)
+        if: always()
+        run: command -v fleet-token >/dev/null 2>&1 && fleet-token calls-report || true
+
+  # Posts the final commit-status update on the PR's head SHA, replacing the
+  # `pending` status that pr-triage-and-ci-dispatch.yml created. `if: !cancelled()` so
+  # failures still get a final pingback, but runs cancelled by concurrency
+  # (superseded by a newer push — expected, not an error) stay silent: the
+  # superseding run re-posts a fresh pending status and delivers the real
+  # final state. The shell step itself no-ops if `head_sha` is empty
+  # (manual workflow_dispatch).
+  #
+  # Statuses (not Check Runs) because the Checks API update endpoint
+  # requires a GitHub App installation token; a pooled PAT is a fine-grained
+  # PAT, which the Statuses API accepts with Statuses:R/W.
+  report:
+    name: Report CI
+    needs: [source-pr, checks]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      # PAT pool: pick whichever pooled account still has REST quota. ONE account's
+      # 5,000/hr used to cover the whole agent fleet, every fleet CI status post, the
+      # deploy graph AND the PR CI dispatcher — when it ran dry, even human PR CI
+      # could not be dispatched (`API rate limit exceeded for user ID 286265802`,
+      # ppap run 32333654329). `GET /rate_limit` does NOT count against the limit, so
+      # probing every token is free. Inlined rather than calling
+      # `scripts/ci/ppap/pat-pool.sh` (the canonical copy — keep the two in step)
+      # because a private-repo checkout itself needs a token, so the pool cannot live
+      # behind it.
+      #
+      # PAT_TOKEN_POOL is the ONLY source — the single-PAT fallback was retired once
+      # the pool was live in all 8 stores (#2611 shipped it, this removed it). That is
+      # deliberate: a fallback meant a mis-set pool silently reverted the whole system
+      # to one account's quota, i.e. straight back to the outage above, looking healthy
+      # the entire time. Now a missing pool fails the job loudly instead.
+      - name: Resolve PAT from pool
+        env:
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+          AUTH_MODE: ${{ vars.FLEET_AUTH_MODE }}
+          APP_ID: ${{ secrets.FLEET_APP_ID }}
+          APP_KEY: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+          # A batch job's PAT budgets from its coordinator (scripts/ci/ppap/fleet-token.sh hint); empty otherwise.
+          FLEET_PAT_HINT: ${{ github.event.client_payload.ctx.pat_hint }}
+        run: |
+          set -uo pipefail
+          if [ "${AUTH_MODE:-pat}" = app ]; then
+            # GitHub App mode (docs/engineering/platform/ppap-github-app.md): one App
+            # installed on every fleet org instead of the pooled user PATs. Mint the
+            # NamThuanVn installation's token here (the checkout needs it), then fetch
+            # scripts/ci/ppap/fleet-token.sh from main and let it install the `gh`
+            # wrapper + git helper that hand every later call its own org's token.
+            D="$RUNNER_TEMP/fleet-app"; mkdir -p "$D/tokens"; chmod 700 "$D" "$D/tokens"
+            B64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+            KEY=$(mktemp); chmod 600 "$KEY"; printf '%s\n' "$APP_KEY" > "$KEY"; NOW=$(date +%s)
+            JWT="$(printf '{"alg":"RS256","typ":"JWT"}' | B64).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW-60)) $((NOW+540)) "$APP_ID" | B64)"
+            JWT="$JWT.$(printf '%s' "$JWT" | openssl dgst -sha256 -sign "$KEY" | B64)"; rm -f "$KEY"
+            ID=$(curl -sf -m 20 -H "Authorization: Bearer $JWT" https://api.github.com/orgs/NamThuanVn/installation | jq -r '.id // empty')
+            TOK=$(curl -sf -m 20 -X POST -H "Authorization: Bearer $JWT" "https://api.github.com/app/installations/${ID:-0}/access_tokens")
+            BEST=$(printf '%s' "$TOK" | jq -r '.token // empty'); EXP=$(printf '%s' "$TOK" | jq -r '.expires_at // empty | fromdateiso8601')
+            [ -n "$BEST" ] || { echo "::error::FLEET_AUTH_MODE=app but no App token for NamThuanVn — check FLEET_APP_ID / FLEET_APP_PRIVATE_KEY on this repo and that the App is installed (ppap-github-app.md)"; exit 1; }
+            echo "::add-mask::$BEST"
+            printf '%s %s\n' "$EXP" "$BEST" > "$D/tokens/NamThuanVn"
+            # raw.githubusercontent.com costs no REST quota; the contents API costs one NT call per job
+            # (about 80 jobs per PR). The contents API stays as the fallback.
+            curl -sf -m 20 -H "Authorization: Bearer $BEST" -o "$D/fleet-token.sh" \
+              'https://raw.githubusercontent.com/NamThuanVn/erp-namthuan/main/scripts/ci/ppap/fleet-token.sh' \
+              || curl -sf -m 20 -H "Authorization: Bearer $BEST" -H 'Accept: application/vnd.github.raw' -o "$D/fleet-token.sh" \
+              'https://api.github.com/repos/NamThuanVn/erp-namthuan/contents/scripts/ci/ppap/fleet-token.sh?ref=main' \
+              || { echo "::error::could not fetch scripts/ci/ppap/fleet-token.sh from main"; exit 1; }
+            FLEET_APP_ID="$APP_ID" FLEET_APP_KEY="$APP_KEY" FLEET_APP_DIR="$D" bash "$D/fleet-token.sh" setup || exit 1
+            # actions/checkout spends one GET /repos/{owner}/{repo}/hash-algorithm per checkout of a
+            # branch, on the token it is given. A checkout that persists no credentials only reads,
+            # so it takes a pooled PAT (CHECKOUT_PAT) for that call; git writes stay on the App.
+            CO=$(FLEET_APP_DIR="$D" "$D/bin/fleet-token" spill NamThuanVn api repos/NamThuanVn/erp-namthuan/hash-algorithm 2>/dev/null) || CO=''
+            if [ -n "$CO" ]; then echo "::add-mask::$CO"; echo "CHECKOUT_PAT=$CO" >> "$GITHUB_ENV"; fi
+            LOGIN='namthuan-erp-fleet[bot]'
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; echo "FLEET_AUTH_MODE=app"; } >> "$GITHUB_ENV"
+            echo "GitHub App -> @$LOGIN"
+          else
+            POOL=$(printf '%s\n' "${PAT_POOL:-}" | tr ',' '\n' | tr -d '[:blank:]' | grep -v '^$')
+            # Shuffle before the scan so EQUAL budgets tie-break evenly. The `-gt` below
+            # keeps the FIRST token on a tie, and a rested pool is ALL ties — every
+            # account reads 5000 — so one account served every job while the rest idled,
+            # which is the concentration the pool exists to prevent. Jobs shuffle
+            # independently, so a fan-out spreads instead of stampeding onto one token.
+            POOL=$(printf '%s\n' "$POOL" | while IFS= read -r T; do printf '%s\t%s\n' "$RANDOM" "$T"; done | sort -n | cut -f2-)
+            # The budget comes from the X-RateLimit headers of a REAL call (GET /user, which
+            # also names the account), never from /rate_limit: for these accounts that
+            # endpoint reports 0 used while real calls show hundreds (2026-10-08, it2nt:
+            # /rate_limit 0 vs /user 916), so every job saw a 5000-each tie and piled onto
+            # one account until GitHub refused it. Stop at the first account with GOOD calls
+            # left — still about one call per job, and the login comes with it.
+            GOOD=1500; BEST=''; BEST_REM=-1; LOGIN=''; BODY=$(mktemp)
+            while IFS= read -r T; do
+              [ -n "$T" ] || continue
+              echo "::add-mask::$T"
+              H=$(curl -s -m 15 -D - -o "$BODY" -H "Authorization: Bearer $T" https://api.github.com/user) || continue
+              R=$(printf '%s\n' "$H" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-ratelimit-remaining"{print $2}' | tail -n1)
+              case "$R" in ''|*[!0-9]*) continue ;; esac
+              L=$(jq -r '.login // empty' "$BODY" 2>/dev/null)
+              [ -n "$L" ] || continue
+              if [ "$R" -gt "$BEST_REM" ]; then BEST="$T"; BEST_REM="$R"; LOGIN="$L"; fi
+              [ "$R" -ge "$GOOD" ] && break
+            done <<< "$POOL"
+            rm -f "$BODY"
+            [ -n "$BEST" ] || { echo "::error::PAT_TOKEN_POOL is unset/empty on this repo, or every token in it was unreachable — see docs/engineering/platform/ppap-secrets.md § PAT_TOKEN_POOL"; exit 1; }
+            { echo "GH_TOKEN=$BEST"; echo "RESOLVED_PAT=$BEST"; echo "RESOLVED_PAT_LOGIN=$LOGIN"; } >> "$GITHUB_ENV"
+            echo "PAT pool -> @$LOGIN ($BEST_REM core remaining)"
+            if [ "$BEST_REM" -lt 500 ]; then
+              echo "::warning::best pooled PAT has only $BEST_REM core calls left — add another account to PAT_TOKEN_POOL"
+            fi
+          fi
+          exit 0
+
+      # Sparse checkout of scripts/ci only. This job otherwise never touches the
+      # repo — the noise scan reads every log through the API — but the digest
+      # step below runs scripts/ci/failure-digest.mjs, and a script belongs in
+      # scripts/ (CLAUDE.md) rather than inlined here where nothing can test it.
+      # One non-cone path keeps this to a few KB, and no `pnpm install` is needed:
+      # the script imports only node: builtins.
+      #
+      # `continue-on-error`: this job's product is the commit status and the
+      # sticky comment. If the checkout blips the digest degrades to absent and
+      # the report still posts — it must never be why a green PR misses its
+      # auto-merge.
+      # A PR can merge while its own CI is still reporting (auto-merge, or a
+      # human), and GitHub deletes refs/pull/N/merge the moment it does — so a
+      # checkout of it failed, report.mjs never arrived, and the run went red with
+      # six annotations over a PR that had just landed fine. Check the ref first
+      # (git protocol, no REST call) and take main, which carries the same
+      # scripts/ci, when it is gone.
+      - name: Pick the digest script ref
+        id: digest_ref
+        env:
+          PR: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          PAT: ${{ env.RESOLVED_PAT }}
+        run: |
+          set -uo pipefail
+          # Emit the commit, not the ref name: actions/checkout skips its
+          # GET /repos/{o}/{r}/hash-algorithm REST call only for a full sha.
+          URL="https://x-access-token:${PAT}@github.com/${PRIVATE_REPO}.git"
+          REF=main
+          SHA=$(git ls-remote "$URL" refs/heads/main | cut -f1)
+          if [ -n "${PR:-}" ]; then
+            M=$(git ls-remote "$URL" "refs/pull/${PR}/merge" | cut -f1)
+            if [ -n "$M" ]; then
+              REF="refs/pull/${PR}/merge"; SHA="$M"
+            else
+              echo "· refs/pull/${PR}/merge is gone (the PR merged or closed during this run) — reporting from main's scripts"
+            fi
+          fi
+          echo "ref=${SHA:-$REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the digest script
+        continue-on-error: true
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          token: ${{ env.CHECKOUT_PAT || env.RESOLVED_PAT }}
+          ref: ${{ steps.digest_ref.outputs.ref }}
+          # scripts/agent/board/lib: the fleet hub client `parts.mjs clear` writes to.
+          sparse-checkout: |
+            scripts/ci
+            scripts/agent/board/lib
+          persist-credentials: false
+
+      # The "green is not clean" scan, folded into this job rather than a
+      # separate one in erp-ci-checks.yml. It was its own job only because that is
+      # where the e2e shards used to live; it reads everything through the API
+      # by run id, so it can run anywhere — and its sole consumer is the status
+      # + comment steps right below it. One report job instead of two.
+      #
+      # Reusable-workflow jobs share THIS run, so `github.run_id` covers every
+      # coordinator job; the fanned-out batches live in other repos and come
+      # from the `e2e_runs`, `check_runs`, `ios_runs` and `android_runs` outputs.
+      #
+      # `continue-on-error` + `set +e`: a scan hiccup must never red a run whose
+      # actual checks passed. When it cannot run, `clean` stays empty, which the
+      # steps below treat as "not clean" — so the failure mode is a missed
+      # auto-merge, never a wrongly-permitted one.
+      - name: Scan this run's logs for noise
+        id: noise
+        continue-on-error: true
+        env:
+          # TWO tokens, by repo. The e2e batch logs live in OTHER fleet repos,
+          # which only the pooled PAT can read — that is why it is here at all.
+          # GITHUB_TOKEN is used for this repo's own jobs, where it always has
+          # actions:read.
+          #
+          # NOTE: permissions were NOT what broke the scan in #3717 — that was
+          # `gh` refusing to print a response containing ANSI escapes (see the
+          # --allow-escape-sequences note below). The split is kept because it is
+          # the right scoping, not because it was the fix.
+          GH_TOKEN: ${{ env.RESOLVED_PAT }}
+          POOL_PAT: ${{ env.RESOLVED_PAT }}
+          SELF_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          E2E_RUNS: ${{ needs.checks.outputs.e2e_runs }}
+          CHECK_RUNS: ${{ needs.checks.outputs.check_runs }}
+          IOS_RUNS: ${{ needs.checks.outputs.ios_runs }}
+          ANDROID_RUNS: ${{ needs.checks.outputs.android_runs }}
+          # What the next push reruns (scripts/ci/rerun.mjs via report.mjs): the native shard plans,
+          # the packages of each Vitest shard, and this run's own failed-only plan.
+          IOS_SHARDS: ${{ needs.checks.outputs.ios_shards }}
+          ANDROID_SHARDS: ${{ needs.checks.outputs.android_shards }}
+          TEST_MEMBERS: ${{ needs.checks.outputs.test_members }}
+          RERUN: ${{ needs.source-pr.outputs.rerun }}
+          # Which categories CI itself calls red. The digest uses this to tell
+          # "this job passed" apart from "this job failed and I could not parse
+          # why" — an unparsed red job must announce itself, not read as silence.
+          R_BIOME: ${{ needs.checks.outputs.biome }}
+          R_TYPE: ${{ needs.checks.outputs.typecheck }}
+          R_LINT: ${{ needs.checks.outputs.lint }}
+          R_TEST: ${{ needs.checks.outputs.test }}
+          R_E2E: ${{ needs.checks.outputs.e2e }}
+          R_NATIVE: ${{ needs.checks.outputs.native }}
+        run: |
+          set +e -uo pipefail   # errexit OFF — zero-match greps below exit non-zero by design
+          # EVERY fanned-out run, e2e and checks alike: the gates, lint,
+          # typecheck and Vitest logs live in check batches in other repos now,
+          # and a run the scan does not list is a log it reports as clean.
+          # Exported because scripts/ci/report.mjs → job-index.mjs reads the
+          # same variable. The ci-sites download below walks it too; a check
+          # batch simply has no ci-sites artifact, which that loop tolerates.
+          BATCH_RUNS="$(jq -cn --argjson a "${E2E_RUNS:-[]}" --argjson b "${CHECK_RUNS:-[]}" \
+            --argjson c "${IOS_RUNS:-[]}" --argjson d "${ANDROID_RUNS:-[]}" \
+            '($a // []) + ($b // []) + ($c // []) + ($d // [])' 2>/dev/null || printf '%s' "${E2E_RUNS:-[]}")"
+          export BATCH_RUNS
+          tmp="$(mktemp -d)"
+          : > "$tmp/e2e.log"; : > "$tmp/biome.log"; : > "$tmp/test.log"
+          : > "$tmp/typecheck.log"; : > "$tmp/eslint.log"; : > "$tmp/native.log"
+          : > "$tmp/runs.tsv"
+          printf '%s\t%s\n' "$GITHUB_REPOSITORY" "$RUN_ID" >> "$tmp/runs.tsv"
+          if [ -n "${BATCH_RUNS:-}" ] && [ "$BATCH_RUNS" != "[]" ]; then
+            printf '%s' "$BATCH_RUNS" \
+              | jq -r '.[]? | [.repo, (.run_id|tostring)] | @tsv' 2>/dev/null >> "$tmp/runs.tsv"
+          fi
+          echo "▶ noise: scanning $(wc -l < "$tmp/runs.tsv") run(s)"
+          while IFS="$(printf '\t')" read -r repo run; do
+            [ -n "$repo" ] && [ -n "$run" ] || continue
+            gh api "repos/${repo}/actions/runs/${run}/jobs" --paginate \
+              --jq '.jobs[]? | select(.conclusion != "skipped") | [(.id|tostring), .name] | @tsv' 2>/dev/null \
+              | while IFS="$(printf '\t')" read -r id name; do
+                  [ -n "$id" ] || continue
+                  # `E2E (shard` and not `E2E`: the plan, build-zone and seed
+                  # jobs share the prefix and carry no test output.
+                  case "$name" in
+                    *"E2E (shard"*)  dest="$tmp/e2e.log" ;;
+                    # BOTH arms, permanently: sync-workflows-to-ppap.yml rsyncs
+                    # file-by-file across the fleet, so there is a window where a
+                    # repo has the new ci-checks and the old ci-pr (or the
+                    # reverse). A single-arm match during that window silently
+                    # reports `biome_warnings: 0, clean: true`.
+                    *"Biome"*|*"Repo gates"*) dest="$tmp/biome.log" ;;
+                    *"Unit tests"*)  dest="$tmp/test.log" ;;
+                    *"Typecheck"*)   dest="$tmp/typecheck.log" ;;
+                    *"ESLint"*)      dest="$tmp/eslint.log" ;;
+                    *"Mobile (iOS)"*|*"Mobile (Android)"*) dest="$tmp/native.log" ;;
+                    *)               continue ;;
+                  esac
+                  # GITHUB_TOKEN for this repo, pooled PAT for the fanned-out
+                  # batch repos it cannot see. Errors are NO LONGER discarded:
+                  # swallowing them is what turned "I could not read the logs"
+                  # into "there is nothing to see" for every run.
+                  if [ "$repo" = "$GITHUB_REPOSITORY" ]; then tok="$SELF_TOKEN"; else tok="$POOL_PAT"; fi
+                  # `--allow-escape-sequences` is REQUIRED, not optional: a job
+                  # log is full of ANSI colour, and newer `gh` refuses to print a
+                  # response containing escapes without it — erroring out with
+                  # "the response contains terminal escape sequences". With the
+                  # old `2>/dev/null` that error was invisible, so every fetch
+                  # produced an empty file and the scan called every run clean
+                  # (#3717). The `sed` below still strips the escapes; this flag
+                  # only lets them out of `gh` so there is something to strip.
+                  if ! GH_TOKEN="$tok" gh api --allow-escape-sequences \
+                       "repos/${repo}/actions/jobs/${id}/logs" 2>"$tmp/fetch.err" \
+                       | sed -E 's/\x1b\[[0-9;]*m//g' >> "$dest"; then
+                    echo "::warning::could not read logs for job ${id} (${name}) in ${repo}: $(head -c 200 "$tmp/fetch.err")"
+                    echo "$repo/$id" >> "$tmp/fetch-failures"
+                  fi
+                done
+          done < "$tmp/runs.tsv"
+          # Bytes actually read. Zero across every log means the scan did not
+          # run — which is NOT the same as a clean run, and must never be
+          # reported as one.
+          bytes=0
+          for f in e2e biome test typecheck eslint native; do
+            bytes=$(( bytes + $(wc -c < "$tmp/$f.log") ))
+          done
+          scan_ok=true
+          if [ "$bytes" -eq 0 ]; then
+            scan_ok=false
+            echo "::warning::noise scan read 0 bytes of job logs — reporting the scan as UNAVAILABLE, not clean (see issue #3717)"
+          fi
+          echo "▶ noise: read ${bytes} byte(s) of job logs; scan_ok=${scan_ok}"
+          # Counters, digest, status line and comment body all come from ONE
+          # tested script now (scripts/ci/report.mjs). What stays here is the
+          # part only a workflow can do: downloading the logs above, and posting
+          # the result below. The composition used to be ~55 lines of grep/awk
+          # here plus ~90 in the two steps after it — untestable, and only
+          # fixable by a merge to main because this tree syncs to the fleet on
+          # merge. See docs/engineering/platform/ppap.md § To CI validation.
+          # The RICH e2e payload. Each batch shard wrote a `ci-sites` artifact
+          # from Playwright's json report — per-attempt status (so a flake is
+          # distinguishable from a break) and the `error-context.md` page
+          # snapshot, neither of which survives into the text log. Pulling them
+          # here is what lets the PR comment replace an artifact download.
+          # Entirely best-effort: no sites simply means a leaner comment.
+          sitesdir="$tmp/sites"; mkdir -p "$sitesdir"
+          SITES_FLAG=""
+          if [ -n "${BATCH_RUNS:-}" ] && [ "$BATCH_RUNS" != "[]" ]; then
+            while IFS=$'\t' read -r brepo brun; do
+              [ -n "$brepo" ] && [ -n "$brun" ] || continue
+              GH_TOKEN="$POOL_PAT" gh run download "$brun" -R "$brepo" -p 'ci-sites-*' \
+                -D "$sitesdir/$brun" >/dev/null 2>&1 || true
+            done < <(printf '%s' "$BATCH_RUNS" | jq -r '.[]? | [.repo, (.run_id|tostring)] | @tsv' 2>/dev/null)
+            if node scripts/ci/payload.mjs --merge "$sitesdir" --out "$tmp/sites.json" 2>/dev/null; then
+              [ -s "$tmp/sites.json" ] && SITES_FLAG="--sites $tmp/sites.json"
+            fi
+          fi
+          echo "▶ rich e2e sites: ${SITES_FLAG:-none collected}"
+
+          JOBS="gates=${R_BIOME:-},typecheck=${R_TYPE:-},lint=${R_LINT:-},vitest=${R_TEST:-},e2e=${R_E2E:-},mobile=${R_NATIVE:-}"
+          out="$tmp/report"
+          SCAN_FLAG=""
+          [ "$scan_ok" = true ] || SCAN_FLAG="--scan-unavailable"
+          if ! node scripts/ci/report.mjs --dir "$tmp" --jobs "$JOBS" $SCAN_FLAG $SITES_FLAG \
+                 --run-url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+                 --out-dir "$out"; then
+            echo "::error::scripts/ci/report.mjs failed — the PR would otherwise get a green-looking empty report"
+            exit 1
+          fi
+          [ -s "$tmp/sites.json" ] && cp "$tmp/sites.json" "$RUNNER_TEMP/ci-sites.json" || true
+          clean=$(jq -r '.clean' "$out/report.json")
+          summary=$(node -e 'const r=require(process.argv[1]);console.log(["flaky","dup_testid","hydration","i18n_missing","font_preload","http_4xx","biome_warnings","vitest_stderr","native_warnings"].map(k=>k+" "+r[k]).join(" · "))' "$out/report.json")
+          {
+            echo "clean=$clean"
+            echo "summary=$summary"
+            echo "scan_ok=$scan_ok"
+            echo "state=$(cat "$out/state.txt")"
+            echo "status=$(cat "$out/status.txt")"
+            echo "logdir=$tmp"
+            # Multiline, so the delimiter form. The body is markdown this script
+            # generated and can never contain the token.
+            echo "comment<<__CI_COMMENT__"
+            cat "$out/comment.md"
+            echo ""
+            echo "__CI_COMMENT__"
+          } >> "$GITHUB_OUTPUT"
+          mkdir -p ci-noise
+          cp "$out/report.json" ci-noise/ci-noise-report.json
+          cat ci-noise/ci-noise-report.json
+          echo "▶ noise: $summary → clean=$clean"
+          exit 0
+
+      - name: Upload noise report
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-noise-report
+          path: ci-noise/ci-noise-report.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Update CI commit status on erp-namthuan
+        id: status
+        env:
+          GH_TOKEN: ${{ env.RESOLVED_PAT }}
+          # scripts/ci/ppap/gh-write.sh moves a write to another pooled account on GitHub's
+          # per-account secondary rate limit, which the pool's probe cannot see.
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+          HEAD_SHA: ${{ github.event.client_payload.head_sha }}
+          # Must match the context the pending status used, or the run leaves a
+          # pending check behind forever and posts its verdict under a second one.
+          STATUS_CONTEXT: ${{ github.event.client_payload.status_context || 'CI' }}
+          R_BIOME: ${{ needs.checks.outputs.biome }}
+          R_TYPE: ${{ needs.checks.outputs.typecheck }}
+          R_LINT: ${{ needs.checks.outputs.lint }}
+          R_TEST: ${{ needs.checks.outputs.test }}
+          R_E2E: ${{ needs.checks.outputs.e2e }}
+          R_NATIVE: ${{ needs.checks.outputs.native }}
+          REPORT_STATE: ${{ steps.noise.outputs.state }}
+          REPORT_STATUS: ${{ steps.noise.outputs.status }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # STATE and DESC are computed by scripts/ci/report.mjs (isGreen /
+          # statusLine) and read back here. The rule they enforce is unchanged and
+          # still load-bearing: EVERY job in the ci-checks graph must be in the
+          # AND, because a job that runs but is missing from it is a job whose
+          # failure the PR reports as green — and a job result that is absent
+          # counts as failure, never as success. That is now covered by a test per
+          # job plus the missing-key case, instead of a conjunction nobody could
+          # exercise.
+          #
+          # The other half of the rule still stands and cannot be tested away:
+          # naming an output erp-ci-checks.yml does NOT expose resolves to an empty
+          # string and pins STATE to failure forever, so a gate folded into an
+          # existing job must NOT get an R_* of its own. It is covered by its host
+          # job's result, and named individually in the report's Repo-gates list.
+          STATE="${REPORT_STATE:-failure}"
+          # A missing REPORT_STATUS means report.mjs never ran at all — e.g. the
+          # `refs/pull/N/merge` checkout above 404s whenever the PR is unmergeable
+          # against main, which takes the "Check out the digest script" step's
+          # `continue-on-error` past the soft "digest absent" case it was written
+          # for and into a total checkout failure, so `scripts/ci/report.mjs`
+          # itself is gone (MODULE_NOT_FOUND). Refusing to post here used to leave
+          # the commit's `pending` status — set when CI was first dispatched —
+          # standing forever, because nothing ever replaces it. Every agent
+          # lane's CI-wait then polls that stuck `pending` for its FULL budget
+          # before giving up, which coalesces into the fleet-wide
+          # `terminal-state-unmet` hold (2026-09-21, fingerprint e239a6eaff6c,
+          # #3806/PR #3830 among others). Post a generic failure description
+          # instead — it still matches STATE's existing "absent means failure"
+          # rule two lines up, and a described failure is what actually lets the
+          # waiting agent (or a human) act on it.
+          DESC="${REPORT_STATUS:-CI reporting failed before it could summarize the run (see the run log) — treating as failure}"
+          # Exposed for the sticky-comment step below — computed before the
+          # head_sha guard so manual workflow_dispatch re-runs still report.
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+          echo "desc=$DESC"  >> "$GITHUB_OUTPUT"
+          if [ -z "${HEAD_SHA:-}" ]; then
+            echo "No head_sha in payload (manual workflow_dispatch?) — skipping pingback."
+            exit 0
+          fi
+          # Writes go through scripts/ci/ppap/gh-write.sh (secondary-rate-limit failover). The
+          # checkout above is continue-on-error, so fall back to plain gh
+          # rather than lose the write when the helper is absent.
+          ghw() { if [ -f scripts/ci/ppap/gh-write.sh ]; then bash scripts/ci/ppap/gh-write.sh "$@"; else gh "$@"; fi; }
+          ghw api repos/${{ env.PRIVATE_REPO }}/statuses/"$HEAD_SHA" \
+            -f state="$STATE" \
+            -f context="${STATUS_CONTEXT:-CI}" \
+            -f description="$DESC" \
+            -f target_url="$RUN_URL"
+          echo "✓ Updated ${STATUS_CONTEXT:-CI} status on $HEAD_SHA — $STATE ($DESC)"
+
+      # Post/refresh a sticky CI report comment on the source PR; flip ANY draft
+      # ready-for-review once CI is green + noise-clean; and — for PRs labeled
+      # `auto-merge` — squash-merge them on the same green+clean bar. The auto-ready
+      # is unconditional (this is the single owner of draft → ready — the /ship-pr,
+      # /ship-docs, /open-pr commands no longer flip it themselves); the
+      # merge is label-gated. Best-effort: `set +e` + `exit 0` so a comment/ready/merge
+      # hiccup (or a PAT missing contents/PR write) never reds this job after the
+      # status posted. `/clear-todo` adds the `auto-merge` label, so its PRs
+      # merge here on green+clean (which is also why its own classifier-blocked
+      # `gh pr merge` is no longer needed — CI lands the merge).
+      - name: Report to PR + auto-ready + auto-merge when clean
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ env.RESOLVED_PAT }}
+          # scripts/ci/ppap/gh-write.sh moves a write to another pooled account on GitHub's
+          # per-account secondary rate limit, which the pool's probe cannot see.
+          PAT_POOL: ${{ secrets.PAT_TOKEN_POOL }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          HEAD_SHA: ${{ github.event.client_payload.head_sha }}
+          STATE: ${{ steps.status.outputs.state }}
+          STATUS_CONTEXT: ${{ github.event.client_payload.status_context || 'CI' }}
+          NOISE_CLEAN: ${{ steps.noise.outputs.clean }}
+          NOISE_SUMMARY: ${{ steps.noise.outputs.summary }}
+          DESC: ${{ steps.status.outputs.desc }}
+          LOGDIR: ${{ steps.noise.outputs.logdir }}
+          NOISE_SCAN_OK: ${{ steps.noise.outputs.scan_ok }}
+          R_BIOME: ${{ needs.checks.outputs.biome }}
+          R_TYPE: ${{ needs.checks.outputs.typecheck }}
+          R_LINT: ${{ needs.checks.outputs.lint }}
+          R_TEST: ${{ needs.checks.outputs.test }}
+          R_E2E: ${{ needs.checks.outputs.e2e }}
+          R_NATIVE: ${{ needs.checks.outputs.native }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # The rerun list's inputs, as in the noise step (scripts/ci/rerun.mjs).
+          IOS_SHARDS: ${{ needs.checks.outputs.ios_shards }}
+          ANDROID_SHARDS: ${{ needs.checks.outputs.android_shards }}
+          TEST_MEMBERS: ${{ needs.checks.outputs.test_members }}
+          RERUN: ${{ needs.source-pr.outputs.rerun }}
+          # The ERP fleet hub (scripts/agent/board/lib/hub.mjs): the parts clear there.
+          ERP_HUB_ENV: ${{ vars.ERP_HUB_ENV }}
+          ERP_HUB_CLIENT_ID_STAGING: ${{ secrets.ERP_HUB_CLIENT_ID_STAGING }}
+          ERP_HUB_CLIENT_SECRET_STAGING: ${{ secrets.ERP_HUB_CLIENT_SECRET_STAGING }}
+          ERP_HUB_CLIENT_ID_PRODUCTION: ${{ secrets.ERP_HUB_CLIENT_ID_PRODUCTION }}
+          ERP_HUB_CLIENT_SECRET_PRODUCTION: ${{ secrets.ERP_HUB_CLIENT_SECRET_PRODUCTION }}
+        run: |
+          set +e -o pipefail
+          [ -n "${PR_NUMBER:-}" ] || { echo "No PR number (manual dispatch?) — skipping PR report."; exit 0; }
+          # Writes go through scripts/ci/ppap/gh-write.sh (secondary-rate-limit failover). The
+          # checkout above is continue-on-error, so fall back to plain gh
+          # rather than lose the write when the helper is absent.
+          ghw() { if [ -f scripts/ci/ppap/gh-write.sh ]; then bash scripts/ci/ppap/gh-write.sh "$@"; else gh "$@"; fi; }
+          REPO="${{ env.PRIVATE_REPO }}"
+          NOISE_SUMMARY="${NOISE_SUMMARY:-unknown (scan unavailable)}"
+          # PR metadata.
+          gh api "repos/$REPO/pulls/$PR_NUMBER" > /tmp/pr.json 2>/dev/null
+          # Stale-run guard: with CI fanned out across multiple ppap repos, a
+          # superseded run in another org can outlive the cancel sweep (dispatch
+          # → run-creation latency). The commit Status above is sha-scoped and
+          # safe, but everything below — sticky comment, auto-ready, auto-merge
+          # — is PR-scoped, so a stale run must not touch it (a late "✅ green"
+          # comment for an old sha would mislead reviewers). Manual
+          # workflow_dispatch reruns carry no head_sha → guard intentionally
+          # skipped, preserving manual-rerun semantics.
+          CURRENT_HEAD=$(jq -r '.head.sha // ""' /tmp/pr.json 2>/dev/null)
+          if [ -n "${HEAD_SHA:-}" ]; then
+            if [ -z "$CURRENT_HEAD" ]; then
+              # Fail CLOSED on a dispatch run: if the metadata fetch failed we
+              # can't prove this run isn't stale, and a stale "✅ green" comment
+              # is worse than a missing one. (Manual reruns have no HEAD_SHA
+              # and never reach here.)
+              echo "::warning::could not verify PR #$PR_NUMBER head (metadata fetch failed) — skipping PR report/ready/merge."
+              exit 0
+            fi
+            if [ "$CURRENT_HEAD" != "$HEAD_SHA" ]; then
+              echo "Stale run: tested $HEAD_SHA but PR #$PR_NUMBER head is now $CURRENT_HEAD — skipping PR report/ready/merge."
+              exit 0
+            fi
+          fi
+          LABELS=$(jq -r '[.labels[].name] | join(",")' /tmp/pr.json 2>/dev/null)
+          DRAFT=$(jq -r '.draft // false' /tmp/pr.json 2>/dev/null)
+          MERGEABLE=$(jq -r '.mergeable // "null"' /tmp/pr.json 2>/dev/null)
+          MERGED=$(jq -r '.merged // false' /tmp/pr.json 2>/dev/null)
+          HAS_LABEL=false; case ",$LABELS," in *",auto-merge,"*) HAS_LABEL=true ;; esac
+
+          # ── The merge bar, for a PR that was SAMPLED ─────────────────────
+          #
+          # Everything above asks "is THIS run green and clean?" — the whole
+          # truth for a PR with one run. A head dispatched several ways is
+          # dispatched that way because one green run proves least there, so
+          # under that question alone the FIRST of five runs to come back clean
+          # would merge on a single sample and silently undo the bar.
+          #
+          # merge-bar.mjs adds the two conditions a wave needs: this run is the
+          # LAST (no sibling `CI n/N` context still pending), and EVERY run-log
+          # row for this commit is clean — the last run being clean says nothing
+          # about the four before it. With one run both collapse to "this run is
+          # clean", so unsampled PRs keep today's behaviour exactly.
+          #
+          # The previous rows come from the ci-report comment, which this step
+          # rewrites further down — so the bar reads it BEFORE that, and
+          # merge-bar.mjs folds this run in itself.
+          #
+          # ABSENT script → old rule. This job checks out the PR's own ref, so a
+          # PR opened before this landed has no merge-bar.mjs, and failing closed
+          # there would strand every in-flight auto-merge (the same shape that
+          # reddened five open PRs when a gate script reached main ahead of
+          # them). PRESENT but unreadable → fail CLOSED, matching the noise scan
+          # above: a missed auto-merge, never a wrongly-permitted one.
+          MERGE_BAR_OK=true
+          MERGE_BAR_WHY=""
+          if [ -n "${HEAD_SHA:-}" ] && [ -f scripts/ci/merge-bar.mjs ]; then
+            gh api "repos/$REPO/commits/$HEAD_SHA/status" >/tmp/bar-status.json 2>/dev/null \
+              || echo '{}' >/tmp/bar-status.json
+            gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+              --jq '[.[] | select(.body|startswith("<!-- ci-report -->"))][0].body' \
+              >/tmp/bar-log.md 2>/dev/null || : >/tmp/bar-log.md
+            BAR_GREEN=false; [ "$STATE" = "success" ] && BAR_GREEN=true
+            BAR_CLEAN=false; [ "$NOISE_CLEAN" = "true" ] && BAR_CLEAN=true
+            BAR=$(node scripts/ci/merge-bar.mjs \
+              --head "$HEAD_SHA" --context "${STATUS_CONTEXT:-CI}" \
+              --green "$BAR_GREEN" --clean "$BAR_CLEAN" \
+              --statuses /tmp/bar-status.json --log /tmp/bar-log.md 2>/dev/null)
+            MERGE_BAR_WHY=$(printf '%s\n' "$BAR" | sed -n 's/^why=//p')
+            case "$BAR" in
+              *"merge=true"*) MERGE_BAR_OK=true ;;
+              *"merge=false"*) MERGE_BAR_OK=false ;;
+              *) MERGE_BAR_OK=false; MERGE_BAR_WHY="merge bar produced no verdict" ;;
+            esac
+            case "$BAR" in
+              *"sampled=true"*) echo "· sampled PR — merge bar: $MERGE_BAR_OK ($MERGE_BAR_WHY)" ;;
+            esac
+          fi
+
+          # Auto-ready: flip ANY draft to ready for review once CI is green +
+          # noise-clean — independent of the `auto-merge` label. The draft state
+          # keeps the merge button disabled while CI is still being driven; once the
+          # run is green + noise-clean there is nothing left to drive, so CI hands the
+          # PR to humans by marking it ready. Single run — the PR dispatcher ignores
+          # `ready_for_review`, so no re-dispatch loop. (Merging is separate and still
+          # requires the `auto-merge` label — see the decision tree below.)
+          READY_LINE=""
+          if [ "$MERGED" != "true" ] && [ "$DRAFT" = "true" ] && [ "$STATE" = "success" ] && [ "$NOISE_CLEAN" = "true" ]; then
+            if [ -f scripts/ci/ppap/mark-ready.sh ]; then
+              READY_OUT=$(bash scripts/ci/ppap/mark-ready.sh /tmp/pr.json "$REPO")
+            else
+              # ABSENT script → this job checked out a PR ref that predates it: one attempt, as before.
+              READY_OUT="draft one attempt failed (no retry: PR predates scripts/ci/ppap/mark-ready.sh)"
+              PR_NODE_ID=$(jq -r '.node_id' /tmp/pr.json 2>/dev/null)
+              if [ -n "$PR_NODE_ID" ] && [ "$PR_NODE_ID" != "null" ] \
+                 && ghw api graphql -f query='mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}' \
+                      -f id="$PR_NODE_ID" >/dev/null; then
+                READY_OUT="ready"
+              fi
+            fi
+            read -r READY_KIND READY_DETAIL <<< "$READY_OUT"
+            if [ "$READY_KIND" = "ready" ]; then
+              DRAFT=false
+              READY_LINE="✅ **Marked ready for review** — green + noise-clean."
+              echo "✓ marked draft PR #$PR_NUMBER ready for review (green + noise-clean)"
+            else
+              READY_LINE="⚠️ Could not mark ready for review — ${READY_DETAIL:-unknown error}."
+              echo "::warning::could not mark PR #$PR_NUMBER ready for review — ${READY_DETAIL:-unknown error}"
+            fi
+          fi
+
+          # Decide the auto-merge action + human-readable reason. Merging requires the
+          # `auto-merge` label (unlike the auto-ready above, which is unconditional).
+          # `/clear-todo` adds the label, so its PRs merge here on green+clean.
+          MERGE_LINE=""
+          if [ "$MERGED" = "true" ]; then
+            MERGE_LINE="✅ Already merged."
+          elif [ "$HAS_LABEL" != "true" ]; then
+            MERGE_LINE="ℹ️ Not auto-merged — add the \`auto-merge\` label to enable."
+          elif [ "$NOISE_CLEAN" != "true" ]; then
+            MERGE_LINE="⏸️ Labeled \`auto-merge\`, but **noise present** ($NOISE_SUMMARY) — not merged. Clear the noise to auto-merge."
+          elif [ "$STATE" != "success" ]; then
+            MERGE_LINE="⏸️ Labeled \`auto-merge\`, but **CI is not green** — not merged."
+          elif [ "$MERGEABLE" = "false" ]; then
+            MERGE_LINE="⚠️ Labeled \`auto-merge\` and green+clean, but **has conflicts** — resolve before it can merge."
+          elif [ "$MERGE_BAR_OK" != "true" ]; then
+            MERGE_LINE="⏸️ Labeled \`auto-merge\` and this run is green + clean, but the **sampling bar is not met** — ${MERGE_BAR_WHY:-not proven}. Not merged."
+          elif [ "$DRAFT" = "true" ]; then
+            MERGE_LINE="⏸️ Labeled \`auto-merge\` and green + clean, but **still a draft** (mark-ready failed) — not merged. Mark it ready for review and merge it, or re-run this job."
+          else
+            # Eligible: green + noise-clean + labeled + mergeable (true/null). The PR
+            # was already flipped ready by the auto-ready block above; squash-merge it.
+            # `sha=` makes the merge atomic: GitHub 409s if the head moved between the
+            # stale-run guard's read and this call, so a raced push can never merge
+            # unvalidated content. (Empty on manual reruns — precondition skipped.)
+            MERGE_ARGS=(-f merge_method=squash)
+            if [ -n "${HEAD_SHA:-}" ]; then MERGE_ARGS+=(-f sha="$HEAD_SHA"); fi
+            if ghw api -X PUT "repos/$REPO/pulls/$PR_NUMBER/merge" "${MERGE_ARGS[@]}" >/tmp/merge.json 2>/tmp/merge.err; then
+              MERGE_LINE="✅ **Auto-merged (squash)** — labeled \`auto-merge\`, CI green, noise-clean."
+              # Delete the PR's head branch now that the merge actually landed.
+              # PR heads live on the agent fork, and GitHub never deletes a
+              # fork's branch when the upstream PR merges (unlike a same-repo
+              # PR, which `delete_branch_on_merge` already covers). ABSENT
+              # script → this job checked out an older PR ref that predates
+              # this — say nothing rather than fail.
+              if [ -f scripts/ci/ppap/delete-merged-head.sh ]; then
+                DELETE_OUT=$(bash scripts/ci/ppap/delete-merged-head.sh /tmp/pr.json "$REPO")
+                read -r DELETE_KIND DELETE_DETAIL <<< "$DELETE_OUT"
+                case "$DELETE_KIND" in
+                  deleted) MERGE_LINE="$MERGE_LINE · head branch \`$DELETE_DETAIL\` deleted" ;;
+                  failed) MERGE_LINE="$MERGE_LINE · head branch not deleted ($DELETE_DETAIL)" ;;
+                esac
+              fi
+            else
+              MERGE_LINE="⚠️ Auto-merge attempt failed: $(tr -d '\n' </tmp/merge.err | sed 's/\"//g' | cut -c1-160). PR left green + ready."
+            fi
+          fi
+
+          # Sticky comment (upsert by the hidden marker) — one comment per PR,
+          # refreshed each run. The body is rebuilt by the same tested script that
+          # produced the status, now that the ready/merge outcome is known; the
+          # marker it emits is what keeps this an edit rather than a new comment
+          # every run.
+          SCAN_FLAG=""
+          [ "${NOISE_SCAN_OK:-true}" = true ] || SCAN_FLAG="--scan-unavailable"
+          SITES_FLAG=""
+          [ -s "$RUNNER_TEMP/ci-sites.json" ] && SITES_FLAG="--sites $RUNNER_TEMP/ci-sites.json"
+          BODY=$(node scripts/ci/report.mjs --dir "$LOGDIR" $SCAN_FLAG $SITES_FLAG \
+            --jobs "gates=${R_BIOME:-},typecheck=${R_TYPE:-},lint=${R_LINT:-},vitest=${R_TEST:-},e2e=${R_E2E:-},mobile=${R_NATIVE:-}" \
+            --run-url "$RUN_URL" --ready-line "$READY_LINE" --merge-line "$MERGE_LINE" \
+            --out-dir "$LOGDIR/report2" --print)
+          if [ -z "$BODY" ]; then
+            echo "::warning::report.mjs produced no comment body — falling back to the status line"
+            BODY="<!-- ci-report -->
+          ## CI report — $( [ "$STATE" = "success" ] && echo "✅ green" || echo "❌ failing" )
+
+          $DESC
+
+          [View CI run]($RUN_URL)"
+          fi
+          # ── ONE comment: the latest report, then every run so far ────────
+          #
+          # These used to be two. The report is REPLACED on every run, so a
+          # reader scrolling a PR found the latest verdict and no trace of the
+          # ones before it; the log held that sequence but sat in a separate
+          # comment the report's own text had to point at. Two comments, two
+          # lookups, two PATCHes — and the question a second run actually
+          # raises, *did my push change anything*, answered in neither place
+          # on its own. Current state on top, history beneath, one comment.
+          #
+          # `HEAD_SHA` comes from the dispatch payload and is EMPTY on a manual
+          # workflow_dispatch re-run — which is exactly how a PR is driven
+          # through repeated runs on one tree. `CURRENT_HEAD` is the live sha
+          # this step already fetched for the stale guard, so fall back to it:
+          # the head column is how a reader tells which runs share a tree, and
+          # a column of dashes would make the streak unreadable.
+          #
+          # Best-effort throughout: the log must never be why the verdict
+          # fails to reach the PR, so a failure here falls back to posting the
+          # report on its own.
+          CID=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq '[.[] | select(.body|startswith("<!-- ci-report -->"))][0].id' 2>/dev/null)
+          PREV=''
+          if [ -n "${CID:-}" ] && [ "$CID" != "null" ]; then
+            PREV=$(gh api "repos/$REPO/issues/comments/$CID" --jq .body 2>/dev/null || true)
+          fi
+
+          # A PR opened before the merge has its history in the OLD standalone
+          # log comment. Seed from it so the table carries over instead of
+          # restarting at row 1, and retire it once its rows have a new home —
+          # otherwise the PR keeps a stale, frozen copy of its own history
+          # directly under the live one.
+          OLD_LOG_CID=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq '[.[] | select(.body|startswith("<!-- ci-run-log -->"))][0].id' 2>/dev/null || true)
+          if [ -n "${OLD_LOG_CID:-}" ] && [ "$OLD_LOG_CID" != "null" ]; then
+            case "$PREV" in
+              *ci-run-log-data*) : ;;  # already merged — the old one is just litter
+              *) PREV=$(gh api "repos/$REPO/issues/comments/$OLD_LOG_CID" --jq .body 2>/dev/null || printf '%s' "$PREV") ;;
+            esac
+          fi
+
+          COMBINED=''
+          if [ -s "$LOGDIR/report2/data.json" ]; then
+            printf '%s' "$BODY" > "$RUNNER_TEMP/ci-report-body.md"
+            COMBINED=$(printf '%s' "$PREV" | node scripts/ci/run-log.mjs \
+              --report "$LOGDIR/report2/data.json" \
+              --report-body "$RUNNER_TEMP/ci-report-body.md" \
+              --run-url "$RUN_URL" --head-sha "${HEAD_SHA:-${CURRENT_HEAD:-}}" \
+              --rerun "${RERUN:-}" 2>/dev/null || true)
+          fi
+          if [ -z "$COMBINED" ]; then
+            echo "::warning::run-log render failed — posting the report without the history table"
+            COMBINED="$BODY"
+          fi
+
+          if [ -n "${CID:-}" ] && [ "$CID" != "null" ]; then
+            ghw api -X PATCH "repos/$REPO/issues/comments/$CID" -f body="$COMBINED" >/dev/null 2>&1 \
+              && echo "✓ Updated CI comment on PR #$PR_NUMBER" \
+              || echo "::warning::could not update CI comment (PAT missing issues:write?)"
+          else
+            ghw api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -f body="$COMBINED" >/dev/null 2>&1 \
+              && echo "✓ Posted CI comment on PR #$PR_NUMBER" \
+              || echo "::warning::could not post CI comment (PAT missing issues:write?)"
+          fi
+
+          # Retire the pre-merge log comment only AFTER its rows are safely in
+          # the combined one, so a failed PATCH above never loses history.
+          if [ -n "${OLD_LOG_CID:-}" ] && [ "$OLD_LOG_CID" != "null" ] && [ "$COMBINED" != "$BODY" ]; then
+            ghw api -X DELETE "repos/$REPO/issues/comments/$OLD_LOG_CID" >/dev/null 2>&1 \
+              && echo "✓ Retired the standalone run-log comment — its rows are in the report now"
+          fi
+
+          # The consolidated comment is up, so the per-job parts on the fleet hub
+          # have served their purpose — clear them. Best-effort by construction:
+          # a part we cannot clear is pruned by the hub after seven days.
+          node scripts/ci/parts.mjs clear --pr "$PR_NUMBER" 2>/dev/null || true
+          echo "▶ $MERGE_LINE"
+          exit 0
+
+      # The job's GitHub calls per token as ONE greppable log line (scripts/ci/ppap/fleet-token.sh
+      # calls-report) — ranks which jobs burn the NT App's 5,000/h. App mode only; never fails.
+      - name: GitHub calls (NT / PAT)
+        if: always()
+        run: command -v fleet-token >/dev/null 2>&1 && fleet-token calls-report || true
